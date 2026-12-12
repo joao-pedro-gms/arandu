@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Configuração e temas do Arandu em TOML"
 
 [dependencies]
@@ -17,4 +18,7 @@ flate2.workspace = true
 tar.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true
+
+[lints]
+workspace = true

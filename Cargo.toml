@@ -16,6 +16,9 @@ eframe.workspace = true
 arandu-config.workspace = true
 arandu-ui.workspace = true
 
+[lints]
+workspace = true
+
 [workspace]
 resolver = "3"
 members = [
@@ -81,12 +84,25 @@ egui_commonmark = { version = "0.26", default-features = false, features = [
     "regex",
 ] }
 
-arandu-core = { path = "crates/core" }
-arandu-config = { path = "crates/config" }
-arandu-ui = { path = "crates/ui" }
-arandu-git = { path = "crates/git" }
-arandu-index = { path = "crates/index" }
-arandu-plugin = { path = "crates/plugin" }
+tempfile = "3.27.0"
+walkdir = "2"
+filetime = "0.2"
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+# Luau embutido, sem dependência de Lua do sistema. `vendored` mantém o binário
+# único; sem features extras para reduzir superfície e tempo de build.
+mlua = { version = "0.11", features = ["luau", "vendored", "send"] }
+
+arandu-core = { version = "0.1.0", path = "crates/core" }
+arandu-config = { version = "0.1.0", path = "crates/config" }
+arandu-ui = { version = "0.1.0", path = "crates/ui" }
+arandu-git = { version = "0.1.0", path = "crates/git" }
+arandu-index = { version = "0.1.0", path = "crates/index" }
+arandu-plugin = { version = "0.1.0", path = "crates/plugin" }
+
+[workspace.lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
+panic = "warn"
 
 [profile.release]
 lto = "thin"

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Interface egui do Arandu"
 
 [features]
@@ -16,7 +17,7 @@ screenshot-tests = []
 eframe.workspace = true
 # Habilita o Noto Emoji monoespaçado para os glifos de pasta/arquivo do modo
 # ícones (🗀/🗋); sem ele o epaint só carrega Ubuntu + egui-icons.
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui.workspace = true
 rust-i18n.workspace = true
 arandu-config.workspace = true
 arandu-core.workspace = true
@@ -33,9 +34,12 @@ open.workspace = true
 # podem ser opcionais, então o wgpu compila nos jobs de teste mesmo quando a
 # feature `screenshot-tests` está desligada (os snapshots só rodam com ela).
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
-filetime = "0.2"
-tempfile = "3.27.0"
+filetime.workspace = true
+tempfile.workspace = true
 
 [[test]]
 name = "screenshots"
 required-features = ["screenshot-tests"]
+
+[lints]
+workspace = true

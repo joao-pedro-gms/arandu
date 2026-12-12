@@ -1,16 +1,9 @@
 [advisories]
 version = 2
-yanked = "warn"
-# Transitórios do eframe/winit/egui sem substituto disponível:
-# - ttf-parser: fontes embutidas do egui (epaint_default_fonts)
-# - zbus/zvariant/zbus_names: stack Wayland do winit
+yanked = "deny"
+# Ignores de advisory devem ser removidos assim que `cargo deny` reportar
+# advisory-not-detected (lista limpa em 2026-12-12 após cargo update).
 ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; via epaint_default_fonts/egui, sem substituto" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; via zbus/winit (Wayland), sem substituto" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; via zbus/winit (Wayland), sem substituto" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; via zbus/winit (Wayland), sem substituto" },
-    { id = "RUSTSEC-2024-0320", reason = "yaml-rust unmaintained; via syntect (parsing de syntaxes), sem substituto direto" },
-    { id = "RUSTSEC-2025-0141", reason = "bincode 1.x unmaintained; via syntect (deserialização de syntax dumps), sem substituto direto" },
 ]
 
 [licenses]
@@ -32,8 +25,10 @@ allow = [
 ]
 
 [bans]
+# "warn" (não "deny"): duplicatas vêm de transitivas (eframe/winit/gix)
+# fora do nosso controle direto — endurecer exige skip list longa e frágil.
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
 
 [sources]
 unknown-registry = "deny"

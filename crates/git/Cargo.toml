@@ -6,11 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Integração Git do Arandu (reservado para a fase 2)"
+publish = false
+description = "Integração Git do Arandu (gix/gitoxide)"
 
 [dependencies]
 gix.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true
+
+[lints]
+workspace = true

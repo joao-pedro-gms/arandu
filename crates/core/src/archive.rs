@@ -73,6 +73,13 @@ pub enum ArchiveError {
         entry: String,
     },
 
+    /// Destino da extração já existe: a extração nunca sobrescreve.
+    #[error("arquivo já existe: {entry}")]
+    AlreadyExists {
+        /// Nome/caminho da entrada rejeitada.
+        entry: String,
+    },
+
     /// Formato não reconhecido pela extensão.
     #[error("formato de arquivo não suportado: {path}")]
     UnsupportedFormat {
@@ -144,6 +151,7 @@ pub fn create_zip(sources: &[PathBuf], destination: &Path) -> Result<(), CoreErr
     let mut writer = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
+    // Symlinks nunca são dereferenciados na criação (ver `add_to_zip`).
 
     for source in sources {
         let name = entry_root(source)?;
@@ -162,6 +170,9 @@ pub fn create_tar(sources: &[PathBuf], destination: &Path) -> Result<(), CoreErr
     validate_destination_outside_sources(sources, destination)?;
     let file = File::create(destination).map_err(|err| CoreError::from_io(destination, err))?;
     let mut builder = tar::Builder::new(file);
+    // Não dereferenciar symlinks: são armazenados como entradas de link,
+    // nunca como cópia do conteúdo apontado (que pode estar fora da árvore).
+    builder.follow_symlinks(false);
 
     for source in sources {
         let name = entry_root(source)?;
@@ -184,12 +195,26 @@ pub fn create_tar(sources: &[PathBuf], destination: &Path) -> Result<(), CoreErr
 /// Extrai `archive` para `destination`, detectando o formato pela extensão.
 ///
 /// `destination` é criado se não existir. Entradas com caminho absoluto ou
-/// contendo `..` são rejeitadas (proteção contra zip-slip).
+/// contendo `..` são rejeitadas (proteção contra zip-slip), assim como
+/// entradas cujo caminho resolvido (através de symlinks pré-existentes em
+/// `destination`) escaparia do destino.
+///
+/// # Política de não-sobrescrita
+///
+/// A extração **nunca sobrescreve** um caminho pré-existente: se o destino
+/// de uma entrada já existir (antes desta extração), a extração falha com
+/// [`ArchiveError::AlreadyExists`] e o conteúdo original é preservado. Em
+/// caso de qualquer erro, tudo que esta extração criou (arquivos e
+/// diretórios) é removido em regime de melhor esforço. O fluxo normal da
+/// UI extrai para diretórios novos e únicos, portanto nada muda para ela.
 pub fn extract(archive: &Path, destination: &Path) -> Result<(), CoreError> {
     extract_with_limits(archive, destination, &ExtractLimits::default())
 }
 
 /// Variante de [`extract`] com [`ExtractLimits`] explícitos.
+///
+/// A política de não-sobrescrita e a limpeza parcial em caso de erro são as
+/// documentadas em [`extract`].
 pub fn extract_with_limits(
     archive: &Path,
     destination: &Path,
@@ -205,17 +230,153 @@ pub fn extract_with_limits(
     })?;
 
     fs::create_dir_all(destination).map_err(|err| CoreError::from_io(destination, err))?;
+    let canonical_destination = destination
+        .canonicalize()
+        .map_err(|err| CoreError::from_io(destination, err))?;
 
-    match format {
-        ArchiveFormat::Zip => extract_zip(archive, destination, limits),
-        ArchiveFormat::Tar => extract_tar(archive, destination, limits),
+    let mut created = Created::default();
+    let result = match format {
+        ArchiveFormat::Zip => extract_zip(
+            archive,
+            destination,
+            &canonical_destination,
+            limits,
+            &mut created,
+        ),
+        ArchiveFormat::Tar => extract_tar(
+            archive,
+            destination,
+            &canonical_destination,
+            limits,
+            &mut created,
+        ),
+    };
+    if result.is_err() {
+        created.cleanup();
+    }
+    result
+}
+
+/// Arquivos/diretórios criados pela extração em curso (para limpeza em erro).
+#[derive(Default)]
+struct Created {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Created {
+    fn cleanup(&self) {
+        for path in &self.files {
+            let _ = fs::remove_file(path);
+        }
+        let mut dirs: Vec<&PathBuf> = self.dirs.iter().collect();
+        dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for path in dirs {
+            let _ = fs::remove_dir(path);
+        }
+    }
+
+    /// Registra os diretórios ainda inexistentes entre `destination`
+    /// (exclusive) e `dir` (inclusive) que um `create_dir_all(dir)` criará.
+    fn record_missing_dirs(&mut self, destination: &Path, dir: &Path) {
+        let mut missing = Vec::new();
+        let mut current: Option<&Path> = Some(dir);
+        while let Some(path) = current {
+            if path == destination || fs::symlink_metadata(path).is_ok() {
+                break;
+            }
+            missing.push(path.to_path_buf());
+            current = path.parent();
+        }
+        for path in missing.into_iter().rev() {
+            if !self.dirs.contains(&path) {
+                self.dirs.push(path);
+            }
+        }
+    }
+
+    fn ensure_dir(&mut self, destination: &Path, dir: &Path) -> Result<(), CoreError> {
+        self.record_missing_dirs(destination, dir);
+        fs::create_dir_all(dir).map_err(|err| CoreError::from_io(dir, err))
+    }
+}
+
+/// Resolve `target` canonicalizando o ancestral existente mais próximo e
+/// juntando o sufixo restante. Symlinks quebrados são resolvidos via
+/// `read_link` (com normalização lexical), até um limite de profundidade.
+fn resolve_nearest_existing(target: &Path) -> PathBuf {
+    resolve_inner(target, 0)
+}
+
+fn resolve_inner(target: &Path, depth: usize) -> PathBuf {
+    for ancestor in target.ancestors() {
+        let Ok(metadata) = fs::symlink_metadata(ancestor) else {
+            continue;
+        };
+        let Ok(suffix) = target.strip_prefix(ancestor) else {
+            continue;
+        };
+        if let Ok(canonical) = ancestor.canonicalize() {
+            return canonical.join(suffix);
+        }
+        if metadata.file_type().is_symlink()
+            && depth < 40
+            && let Ok(link) = fs::read_link(ancestor)
+        {
+            let base = if link.is_absolute() {
+                link
+            } else {
+                ancestor
+                    .parent()
+                    .map(|parent| parent.join(&link))
+                    .unwrap_or(link)
+            };
+            return resolve_inner(&normalize_path(&base.join(suffix)), depth + 1);
+        }
+        // Ancestral existe mas não canonicaliza (raro): usa o próprio caminho.
+        return normalize_path(&ancestor.join(suffix));
+    }
+    target.to_path_buf()
+}
+
+/// Normalização lexical de `.`/`..` (sem tocar o sistema de arquivos).
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Exige que `target` resolvido (ver [`resolve_nearest_existing`]) permaneça
+/// sob `canonical_destination`; caso contrário, `UnsafeEntry`.
+fn ensure_under_destination(
+    canonical_destination: &Path,
+    target: &Path,
+    entry: &str,
+) -> Result<(), ArchiveError> {
+    let resolved = resolve_nearest_existing(target);
+    if resolved.starts_with(canonical_destination) {
+        Ok(())
+    } else {
+        Err(ArchiveError::UnsafeEntry {
+            entry: entry.to_owned(),
+        })
     }
 }
 
 fn extract_zip(
     archive: &Path,
     destination: &Path,
+    canonical_destination: &Path,
     limits: &ExtractLimits,
+    created: &mut Created,
 ) -> Result<(), CoreError> {
     let file = File::open(archive).map_err(|err| CoreError::from_io(archive, err))?;
     let mut zip = zip::ZipArchive::new(file)
@@ -258,12 +419,64 @@ fn extract_zip(
         }
 
         let target = destination.join(relative);
+        // Defesa contra symlink pré-existente em `destination` apontando
+        // para fora: resolve o ancestral existente mais próximo ANTES de
+        // criar qualquer diretório/arquivo.
+        ensure_under_destination(canonical_destination, &target, &name)
+            .map_err(|error| archive_error(archive, error))?;
+
         if entry.is_dir() {
-            fs::create_dir_all(&target).map_err(|err| CoreError::from_io(&target, err))?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|err| CoreError::from_io(parent, err))?;
+            // Diretório já existente é reutilizado; arquivo/symlink no lugar é erro.
+            if let Ok(metadata) = fs::symlink_metadata(&target)
+                && !metadata.is_dir()
+            {
+                return Err(archive_error(
+                    archive,
+                    ArchiveError::AlreadyExists { entry: name },
+                ));
             }
+            created.ensure_dir(destination, &target)?;
+        } else {
+            // Não-sobrescrita: nada pré-existente pode ser substituído.
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(archive_error(
+                    archive,
+                    ArchiveError::AlreadyExists { entry: name },
+                ));
+            }
+            if let Some(parent) = target.parent() {
+                created.ensure_dir(destination, parent)?;
+                // Revalidar após criar os pais (paranoia contra corrida/symlink).
+                ensure_under_destination(canonical_destination, &target, &name)
+                    .map_err(|error| archive_error(archive, error))?;
+            }
+            created.files.push(target.clone());
+
+            if entry.is_symlink() {
+                // Entrada symlink (unix): recriar o link, nunca seguir para
+                // escrever conteúdo. Entradas subsequentes que o atravessam
+                // são barradas por `ensure_under_destination`.
+                #[cfg(unix)]
+                {
+                    let mut link_target = String::new();
+                    entry
+                        .read_to_string(&mut link_target)
+                        .map_err(|source| archive_error(archive, ArchiveError::Io(source)))?;
+                    std::os::unix::fs::symlink(&link_target, &target)
+                        .map_err(|err| CoreError::from_io(&target, err))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(archive_error(
+                        archive,
+                        ArchiveError::UnsafeEntry { entry: name },
+                    ));
+                }
+                continue;
+            }
+
+            #[cfg(unix)]
+            let unix_mode = entry.unix_mode();
             let mut output =
                 File::create(&target).map_err(|err| CoreError::from_io(&target, err))?;
             // Cópia limitada mesmo se `entry.size()` mentir: lê no máximo o
@@ -278,13 +491,18 @@ fn extract_zip(
             .map_err(|err| CoreError::from_io(&target, err))?;
             if written > allowed {
                 drop(output);
-                let _ = fs::remove_file(&target);
                 return Err(archive_error(
                     archive,
                     ArchiveError::LimitExceeded { entry: name },
                 ));
             }
             total_written = total_written.saturating_add(written);
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o7777));
+            }
+            drop(output);
         }
     }
 
@@ -294,7 +512,9 @@ fn extract_zip(
 fn extract_tar(
     archive: &Path,
     destination: &Path,
+    canonical_destination: &Path,
     limits: &ExtractLimits,
+    created: &mut Created,
 ) -> Result<(), CoreError> {
     let file = File::open(archive).map_err(|err| CoreError::from_io(archive, err))?;
     // `.tar.gz`/`.tgz` são gzip sobre tar: desembrulhar o GzDecoder antes.
@@ -340,14 +560,47 @@ fn extract_tar(
         }
         total = total.saturating_add(entry_size);
 
-        // `unpack_in` já sanitiza, mas validamos o nome e o retorno para
-        // tratar qualquer entrada fora de `destination` como erro explícito.
+        // `unpack_in` já sanitiza lexicalmente, mas validamos o nome, o
+        // ancestral resolvido (symlinks pré-existentes no destino) e o
+        // retorno para tratar qualquer entrada fora como erro explícito.
         if !is_safe_name(&name) {
             return Err(archive_error(
                 archive,
                 ArchiveError::UnsafeEntry { entry: name },
             ));
         }
+        let target = destination.join(&name);
+        ensure_under_destination(canonical_destination, &target, &name)
+            .map_err(|error| archive_error(archive, error))?;
+
+        let entry_type = entry.header().entry_type();
+        let is_dir_entry = entry_type.is_dir();
+        if is_dir_entry {
+            if let Ok(metadata) = fs::symlink_metadata(&target)
+                && !metadata.is_dir()
+            {
+                return Err(archive_error(
+                    archive,
+                    ArchiveError::AlreadyExists { entry: name },
+                ));
+            }
+            created.record_missing_dirs(destination, &target);
+        } else {
+            // Arquivos (e links): nunca sobrescrever caminho pré-existente.
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(archive_error(
+                    archive,
+                    ArchiveError::AlreadyExists { entry: name },
+                ));
+            }
+            if let Some(parent) = target.parent() {
+                created.record_missing_dirs(destination, parent);
+            }
+            // Registrar ANTES do unpack: se ele falhar no meio, a limpeza
+            //remove o parcial. `remove_file` em caminho nunca criado é ignorado.
+            created.files.push(target.clone());
+        }
+
         let unpacked = entry
             .unpack_in(destination)
             .map_err(|err| archive_error(archive, ArchiveError::Io(err)))?;
@@ -401,15 +654,15 @@ fn add_to_zip<W: io::Write + io::Seek>(
     let mut stack: Vec<(PathBuf, String)> = vec![(source.to_path_buf(), entry.to_owned())];
     while let Some((current, entry)) = stack.pop() {
         let metadata = fs::symlink_metadata(&current)?;
-        // Segue symlink apenas para classificar (comportamento anterior);
-        // FIFO/socket/device não são arquivo regular e são rejeitados
-        // em vez de bloquear em `File::open`.
-        let effective = if metadata.file_type().is_symlink() {
-            fs::metadata(&current)?
-        } else {
-            metadata
-        };
-        if effective.is_dir() {
+        // Política de symlink (zip): armazenar como entrada de link via
+        // `add_symlink` — nunca dereferenciar silenciosamente. O conteúdo
+        // apontado (possivelmente fora da árvore) não entra no arquivo.
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&current)?;
+            writer.add_symlink(&entry, target.to_string_lossy(), options)?;
+            continue;
+        }
+        if metadata.is_dir() {
             writer.add_directory(format!("{entry}/"), options)?;
             let mut children: Vec<PathBuf> = fs::read_dir(&current)?
                 .collect::<Result<Vec<_>, _>>()?
@@ -424,9 +677,17 @@ fn add_to_zip<W: io::Write + io::Seek>(
                     .unwrap_or_default();
                 stack.push((child, format!("{entry}/{name}")));
             }
-        } else if effective.is_file() {
+        } else if metadata.is_file() {
+            // Preservar o modo unix (incl. bit executável) quando disponível.
+            #[allow(unused_mut)]
+            let mut file_options = options;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file_options = file_options.unix_permissions(metadata.permissions().mode());
+            }
             let mut file = File::open(&current)?;
-            writer.start_file(&entry, options)?;
+            writer.start_file(&entry, file_options)?;
             io::copy(&mut file, writer)?;
         } else {
             return Err(ArchiveError::NonRegularFile {
@@ -727,5 +988,194 @@ mod tests {
         let novo = work.path().join("novo/destino");
         extract(&archive, &novo).expect("extrai criando destino");
         assert!(novo.join("origem/a.txt").is_file());
+    }
+
+    fn make_zip(archive: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(archive).expect("cria zip de teste");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, content) in entries {
+            writer.start_file(*name, options).expect("inicia entrada");
+            writer.write_all(content).expect("escreve conteúdo");
+        }
+        writer.finish().expect("finaliza zip");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_symlink_in_destination_is_rejected() {
+        let work = tempfile::tempdir().expect("cria diretório");
+        let outside = tempfile::tempdir().expect("cria fora");
+        let dest = tempfile::tempdir().expect("cria destino");
+        std::os::unix::fs::symlink(outside.path(), dest.path().join("evil"))
+            .expect("cria symlink no destino");
+        let archive = work.path().join("malicioso.zip");
+        make_zip(&archive, &[("evil/pwned.txt", b"pwned")]);
+
+        let error = extract(&archive, dest.path()).expect_err("symlink para fora deve falhar");
+        assert!(
+            matches!(error, super::CoreError::Archive { .. }),
+            "{error:?}"
+        );
+        assert!(
+            !outside.path().join("pwned.txt").exists(),
+            "nada pode vazar"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_symlink_in_destination_is_rejected() {
+        let work = tempfile::tempdir().expect("cria diretório");
+        let outside = tempfile::tempdir().expect("cria fora");
+        let dest = tempfile::tempdir().expect("cria destino");
+        std::os::unix::fs::symlink(outside.path(), dest.path().join("evil"))
+            .expect("cria symlink no destino");
+        let archive = work.path().join("malicioso.tar");
+        let file = fs::File::create(&archive).expect("cria tar");
+        let mut builder = tar::Builder::new(file);
+        builder
+            .append_data(
+                &mut tar::Header::new_gnu(),
+                "evil/pwned.txt",
+                b"pwned".as_slice(),
+            )
+            .expect("adiciona entrada");
+        builder.finish().expect("finaliza tar");
+
+        assert!(extract(&archive, dest.path()).is_err());
+        assert!(!outside.path().join("pwned.txt").exists());
+    }
+
+    #[test]
+    fn zip_no_overwrite_preexisting_file() {
+        let work = tempfile::tempdir().expect("cria diretório");
+        let dest = tempfile::tempdir().expect("cria destino");
+        fs::write(dest.path().join("a.txt"), b"original").expect("cria pré-existente");
+        let archive = work.path().join("entrada.zip");
+        make_zip(&archive, &[("a.txt", b"novo")]);
+
+        assert!(extract(&archive, dest.path()).is_err());
+        assert_eq!(
+            fs::read(dest.path().join("a.txt")).expect("lê original"),
+            b"original",
+            "bytes originais intactos"
+        );
+    }
+
+    #[test]
+    fn zip_partial_extraction_is_cleaned_up_on_error() {
+        let work = tempfile::tempdir().expect("cria diretório");
+        let dest = tempfile::tempdir().expect("cria destino");
+        let archive = work.path().join("parcial.zip");
+        // 1ª entrada válida, 2ª insegura (zip-slip): a 1ª deve ser removida.
+        make_zip(&archive, &[("good.txt", b"ok"), ("../evil.txt", b"pwned")]);
+
+        assert!(extract(&archive, dest.path()).is_err());
+        assert!(
+            !dest.path().join("good.txt").exists(),
+            "arquivo criado antes do erro deve ser limpo"
+        );
+    }
+
+    #[test]
+    fn tar_no_overwrite_preexisting_file() {
+        let work = tempfile::tempdir().expect("cria diretório");
+        let dest = tempfile::tempdir().expect("cria destino");
+        fs::write(dest.path().join("a.txt"), b"original").expect("cria pré-existente");
+        let archive = work.path().join("entrada.tar");
+        let file = fs::File::create(&archive).expect("cria tar");
+        let mut builder = tar::Builder::new(file);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "a.txt", b"novo".as_slice())
+            .expect("adiciona entrada");
+        builder.finish().expect("finaliza tar");
+
+        assert!(extract(&archive, dest.path()).is_err());
+        assert_eq!(
+            fs::read(dest.path().join("a.txt")).expect("lê original"),
+            b"original"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creation_does_not_dereference_symlink_to_outside() {
+        // Política implementada: zip via `add_symlink`, tar via
+        // `follow_symlinks(false)` — o link é preservado como entrada de
+        // link e o conteúdo apontado NUNCA vira arquivo regular.
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempfile::tempdir().expect("cria diretório");
+        let outside = tempfile::tempdir().expect("cria fora");
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, b"SECRET").expect("cria segredo fora da árvore");
+        let tree = work.path().join("tree");
+        fs::create_dir_all(&tree).expect("cria árvore");
+        fs::write(tree.join("readme.txt"), b"hello").expect("cria readme");
+        std::os::unix::fs::symlink(&secret, tree.join("link")).expect("cria symlink");
+
+        for (archive_name, is_zip) in [("saida.zip", true), ("saida.tar", false)] {
+            let archive = work.path().join(archive_name);
+            let created = if is_zip {
+                create_zip(std::slice::from_ref(&tree), &archive)
+            } else {
+                create_tar(std::slice::from_ref(&tree), &archive)
+            };
+            let dest = tempfile::tempdir().expect("cria destino");
+            match created {
+                Ok(()) => {
+                    extract(&archive, dest.path()).expect("extrai arquivo criado");
+                    let extracted = dest.path().join("tree/link");
+                    let metadata = fs::symlink_metadata(&extracted).expect("link extraído existe");
+                    assert!(
+                        metadata.file_type().is_symlink(),
+                        "{archive_name}: symlink deve ser extraído como link, não dereferenciado"
+                    );
+                    let as_file = fs::read(&extracted).unwrap_or_default();
+                    // Se for link válido, read segue para o segredo; o que importa
+                    // é que ele NÃO é arquivo regular com o conteúdo copiado.
+                    assert!(
+                        !metadata.is_file() || as_file != b"SECRET",
+                        "{archive_name}"
+                    );
+                    let _ = metadata.permissions().mode();
+                }
+                Err(error) => {
+                    // Alternativa aceitável pela especificação: erro explícito.
+                    assert!(
+                        matches!(error, super::CoreError::Archive { .. }),
+                        "{error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_preserves_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempfile::tempdir().expect("cria diretório");
+        let dest = tempfile::tempdir().expect("cria destino");
+        let script = work.path().join("run.sh");
+        fs::write(&script, b"#!/bin/sh\necho oi\n").expect("cria script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let archive = work.path().join("saida.zip");
+        create_zip(std::slice::from_ref(&script), &archive).expect("cria zip");
+
+        extract(&archive, dest.path()).expect("extrai zip");
+        let mode = fs::metadata(dest.path().join("run.sh"))
+            .expect("lê extraído")
+            .permissions()
+            .mode();
+        assert_ne!(
+            mode & 0o100,
+            0,
+            "bit executável do dono preservado (mode={mode:o})"
+        );
     }
 }

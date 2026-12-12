@@ -1,8 +1,5 @@
 _version = 1
 
-welcome = "Bem-vindo ao Arandu"
-welcome_hint = "Seu gerenciador de arquivos customizável. Pressione Ctrl+Q para sair."
-
 menu = "Menu da aplicação"
 search = "Pesquisar"
 toggle_theme = "Alternar tema"
@@ -112,6 +109,7 @@ batch_rename_title = "Renomear em lote"
 batch_rename_pattern = "Padrão"
 batch_rename_hint = "Use {name}, {ext} e {n} no padrão."
 batch_rename_no_selection = "Selecione ao menos um arquivo para renomear em lote."
+batch_rename_no_parent = "O caminho não tem diretório pai."
 batch_rename_empty = "O novo nome não pode ficar vazio."
 batch_rename_invalid = "O novo nome deve ser um nome de arquivo simples."
 batch_rename_duplicate = "Dois arquivos terminariam com o mesmo nome: %{name}"

@@ -1820,8 +1820,11 @@ impl AranduApp {
                         }
                         self.reload_after(&result.op);
                     }
-                    Err(OpsError::Cancelled) => {}
+                    Err(OpsError::Cancelled) => {
+                        self.reload_after(&result.op);
+                    }
                     Err(err) => {
+                        self.reload_after(&result.op);
                         self.ops.notice = Some(Notice::error(
                             rust_i18n::t!("op_failed", error = err.to_string()).to_string(),
                         ));
@@ -1939,6 +1942,20 @@ impl AranduApp {
         }
     }
 
+    /// Enfileira uma operação, mostrando erro localizado se a fila recusar.
+    /// Retorna `true` apenas quando a operação foi efetivamente enfileirada.
+    fn enqueue_op(&mut self, op: Op) -> bool {
+        match self.queue.enqueue(op) {
+            Ok(()) => true,
+            Err(error) => {
+                self.ops.notice = Some(Notice::error(
+                    rust_i18n::t!("op_failed", error = error.to_string()).to_string(),
+                ));
+                false
+            }
+        }
+    }
+
     /// Enfileira cópia/movimento da seleção ativa para o painel oposto.
     fn start_transfer(&mut self, kind: OpKind) {
         let paths = self.active_panel().selected_paths();
@@ -1946,12 +1963,13 @@ impl AranduApp {
             return;
         }
         let target = self.other_cwd();
+        let mut enqueued = true;
         for path in paths {
-            let _ = self
-                .queue
-                .enqueue(Op::new(kind, path, Some(target.clone())));
+            enqueued = self.enqueue_op(Op::new(kind, path, Some(target.clone()))) && enqueued;
         }
-        self.ops.notice = None;
+        if enqueued {
+            self.ops.notice = None;
+        }
     }
 
     /// Abre o diálogo de renomeação para o primeiro item selecionado.
@@ -2081,7 +2099,7 @@ impl AranduApp {
 
             for (path, new_name) in renames {
                 let Some(parent) = path.parent() else {
-                    failures.push((path, "caminho sem diretório pai".to_owned()));
+                    failures.push((path, rust_i18n::t!("batch_rename_no_parent").to_string()));
                     continue;
                 };
                 let target = parent.join(new_name.trim());
@@ -2402,7 +2420,9 @@ impl AranduApp {
             return;
         }
 
-        self.git.log_dir = Some(dir.clone());
+        // `log_dir` só é marcado quando o pump aplica o resultado; enquanto
+        // a consulta está em voo, `log_receiver.is_some()` evita duplicatas
+        // e um resultado descartado pode ser pedido de novo ao voltar.
         let (sender, receiver) = mpsc::channel();
         self.git.log_receiver = Some(receiver);
         std::thread::spawn(move || {
@@ -2443,7 +2463,7 @@ impl AranduApp {
             return;
         }
 
-        self.git.blame_path = Some(path.clone());
+        // `blame_path` só é marcado na aplicação do resultado (ver log).
         let (sender, receiver) = mpsc::channel();
         self.git.blame_receiver = Some(receiver);
         std::thread::spawn(move || {
@@ -2475,7 +2495,7 @@ impl AranduApp {
             return;
         }
 
-        self.git.branches_dir = Some(dir.clone());
+        // `branches_dir` só é marcado na aplicação do resultado (ver log).
         let (sender, receiver) = mpsc::channel();
         self.git.branches_receiver = Some(receiver);
         std::thread::spawn(move || {
@@ -2505,7 +2525,7 @@ impl AranduApp {
             return;
         }
 
-        self.git.stashes_dir = Some(dir.clone());
+        // `stashes_dir` só é marcado na aplicação do resultado (ver log).
         let (sender, receiver) = mpsc::channel();
         self.git.stashes_receiver = Some(receiver);
         std::thread::spawn(move || {
@@ -2546,8 +2566,9 @@ impl AranduApp {
             return;
         }
 
-        self.git.requested_dir = Some(dir.clone());
-        self.git.last_loaded = Some(Instant::now());
+        // `requested_dir`/`last_loaded` só são marcados quando o pump aplica
+        // o resultado; em voo, `receiver.is_some()` evita duplicatas e um
+        // resultado descartado pode ser pedido de novo ao voltar ao diretório.
         let (sender, receiver) = mpsc::channel();
         self.git.receiver = Some(receiver);
         std::thread::spawn(move || {
@@ -2585,9 +2606,11 @@ impl AranduApp {
         self.git.receiver = None;
         let (dir, refresh) = result;
         // Descarta resultados de um diretório que não é mais o alvo.
-        if self.git.requested_dir.as_deref() != Some(dir.as_path()) {
+        if self.git_target_dir() != dir {
             return;
         }
+        self.git.requested_dir = Some(dir.clone());
+        self.git.last_loaded = Some(Instant::now());
         match refresh {
             GitRefresh::NotRepository => {
                 self.git.root = None;
@@ -3139,7 +3162,7 @@ impl AranduApp {
     fn confirm_delete(&mut self) {
         if let Some(paths) = self.delete_confirm.take() {
             for path in paths {
-                let _ = self.queue.enqueue(Op::new(OpKind::Delete, path, None));
+                self.enqueue_op(Op::new(OpKind::Delete, path, None));
             }
         }
     }
@@ -3150,8 +3173,19 @@ impl AranduApp {
             return;
         };
         if let Some(op) = ops::undo(&completed) {
-            let _ = self.queue.enqueue(op);
-            self.ops.notice = Some(Notice::info(rust_i18n::t!("undo_done").to_string()));
+            // `UndoStack` não tem peek; devolve a entrada se o enqueue falhar
+            // para a operação continuar desfazível, sem falso sucesso.
+            match self.queue.enqueue(op) {
+                Ok(()) => {
+                    self.ops.notice = Some(Notice::info(rust_i18n::t!("undo_done").to_string()));
+                }
+                Err(error) => {
+                    self.undo.push(completed);
+                    self.ops.notice = Some(Notice::error(
+                        rust_i18n::t!("op_failed", error = error.to_string()).to_string(),
+                    ));
+                }
+            }
         }
     }
 
@@ -4277,23 +4311,18 @@ impl AranduApp {
     ) {
         let dark = ui.visuals().dark_mode;
         let text_color = ui.visuals().text_color();
-        let rebuild = match &self.preview.job {
-            Some((cached_key, cached_dark, _)) => cached_key != key || *cached_dark != dark,
-            None => true,
+        let job = match &self.preview.job {
+            Some((cached_key, cached_dark, cached_job))
+                if cached_key == key && *cached_dark == dark =>
+            {
+                Arc::clone(cached_job)
+            }
+            _ => {
+                let job = Arc::new(build_text_job(text, syntax_name, dark, text_color));
+                self.preview.job = Some((key.clone(), dark, Arc::clone(&job)));
+                job
+            }
         };
-        if rebuild {
-            self.preview.job = Some((
-                key.clone(),
-                dark,
-                Arc::new(build_text_job(text, syntax_name, dark, text_color)),
-            ));
-        }
-        let job = self
-            .preview
-            .job
-            .as_ref()
-            .map(|(_, _, job)| Arc::clone(job))
-            .expect("job recém-construído");
 
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             if truncated {
@@ -4731,12 +4760,22 @@ impl AranduApp {
                     dialog.error = Some(rust_i18n::t!("rename_empty").to_string());
                     self.rename = Some(dialog);
                 } else {
-                    let _ = self.queue.enqueue(Op::new(
+                    match self.queue.enqueue(Op::new(
                         OpKind::Rename,
-                        dialog.path,
+                        dialog.path.clone(),
                         Some(PathBuf::from(name)),
-                    ));
-                    self.ops.notice = None;
+                    )) {
+                        Ok(()) => {
+                            self.ops.notice = None;
+                        }
+                        Err(error) => {
+                            let message =
+                                rust_i18n::t!("op_failed", error = error.to_string()).to_string();
+                            dialog.error = Some(message.clone());
+                            self.ops.notice = Some(Notice::error(message));
+                            self.rename = Some(dialog);
+                        }
+                    }
                 }
             } else if !cancel {
                 self.rename = Some(dialog);
@@ -7176,6 +7215,43 @@ mod tests {
             harness.query_all_by_label(&expected).count() >= 1,
             "linha do log não apareceu na árvore de acessibilidade: {expected:?}"
         );
+    }
+
+    #[test]
+    fn discarded_git_log_result_can_be_requested_again() {
+        let dir_a = tempfile::tempdir().expect("cria diretório A");
+        let dir_b = tempfile::tempdir().expect("cria diretório B");
+        let mut app = AranduApp::new_at(Config::default(), dir_a.path());
+        app.git.visible = true;
+        app.git.tab = GitTab::Log;
+
+        app.request_git_log(false);
+        assert!(app.git.log_receiver.is_some(), "consulta deveria voar");
+        // Em voo, o marcador ainda não pode estar aplicado.
+        assert_eq!(app.git.log_dir, None);
+
+        // Substitui o receiver pela resposta (já pronta) do diretório A.
+        let (sender, receiver) = mpsc::channel();
+        app.git.log_receiver = Some(receiver);
+        sender
+            .send((dir_a.path().to_path_buf(), Ok(Vec::new())))
+            .expect("envia resultado A");
+
+        // Navega para B antes do pump: o resultado de A é descartado e não
+        // pode deixar `log_dir` marcado para A.
+        app.left.cwd = dir_b.path().to_path_buf();
+        app.pump_git_log();
+        assert!(app.git.log_receiver.is_none(), "receiver deveria drenar");
+        assert_eq!(app.git.log_dir, None, "descarte não marca o diretório");
+
+        // Ao voltar para A, a aba Log deve pedir a consulta de novo.
+        app.left.cwd = dir_a.path().to_path_buf();
+        app.request_git_log(false);
+        assert!(
+            app.git.log_receiver.is_some(),
+            "resultado descartado deve ser re-solicitável"
+        );
+        app.git.log_receiver = None;
     }
 
     /// Abre o painel Git e espera o primeiro status assíncrono.

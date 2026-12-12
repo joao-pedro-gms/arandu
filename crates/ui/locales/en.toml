@@ -1,8 +1,5 @@
 _version = 1
 
-welcome = "Welcome to Arandu"
-welcome_hint = "Your customizable file manager. Press Ctrl+Q to quit."
-
 menu = "Application menu"
 search = "Search"
 toggle_theme = "Switch theme"
@@ -112,6 +109,7 @@ batch_rename_title = "Batch rename"
 batch_rename_pattern = "Pattern"
 batch_rename_hint = "Use {name}, {ext} and {n} in the pattern."
 batch_rename_no_selection = "Select at least one file to rename in batch."
+batch_rename_no_parent = "Path has no parent directory."
 batch_rename_empty = "The new name cannot be empty."
 batch_rename_invalid = "The new name must be a simple file name."
 batch_rename_duplicate = "Two files would end up with the same name: %{name}"

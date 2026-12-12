@@ -52,6 +52,39 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
     result
 }
 
+/// Moves a broken configuration file aside so a later save cannot destroy it.
+///
+/// Callers that fall back to defaults after a load error should quarantine
+/// the original file first: otherwise the next save would overwrite the
+/// user's (possibly recoverable) settings with the defaults. The file is
+/// renamed to a sibling `<file_name>.broken-<unix_seconds>` (with `-2`,
+/// `-3`, ... appended on collision) in the same directory; its content is
+/// never copied or deleted. Returns the quarantined path, or `None` when
+/// `path` does not exist or the rename fails.
+pub fn quarantine_broken_file(path: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    for attempt in 0..100 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.broken-{secs}")
+        } else {
+            format!("{file_name}.broken-{secs}-{}", attempt + 1)
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        return std::fs::rename(path, &candidate).ok().map(|()| candidate);
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -438,7 +471,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Theme};
+    use super::{Config, Theme, quarantine_broken_file};
     use std::path::Path;
 
     #[test]
@@ -601,6 +634,74 @@ mod tests {
     #[test]
     fn unknown_top_level_field_is_an_error() {
         assert!(Config::from_toml("inexistente = 1\n").is_err());
+    }
+
+    #[test]
+    fn quarantine_moves_broken_file_preserving_bytes() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "isto não é toml válido [[[ ").expect("escreve arquivo quebrado");
+
+        let quarantined =
+            quarantine_broken_file(&file).expect("arquivo deve ser posto em quarentena");
+
+        assert!(!file.exists());
+        assert_eq!(quarantined.parent(), Some(dir.path()));
+        assert!(
+            quarantined
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("config.toml.broken-")),
+            "nome inesperado: {}",
+            quarantined.display()
+        );
+        assert_eq!(
+            std::fs::read(&quarantined).expect("lê arquivo em quarentena"),
+            "isto não é toml válido [[[ ".as_bytes()
+        );
+    }
+
+    #[test]
+    fn quarantine_missing_file_returns_none() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let file = dir.path().join("ausente.toml");
+        assert_eq!(quarantine_broken_file(&file), None);
+    }
+
+    #[test]
+    fn quarantine_collision_increments_suffix() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "quebrado").expect("escreve arquivo quebrado");
+        // Pré-ocupa os candidatos dos próximos segundos para forçar o sufixo.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio após epoch")
+            .as_secs();
+        for secs in now..now + 5 {
+            std::fs::write(
+                dir.path().join(format!("config.toml.broken-{secs}")),
+                "ocupado",
+            )
+            .expect("pré-ocupa candidato");
+        }
+
+        let quarantined =
+            quarantine_broken_file(&file).expect("arquivo deve ser posto em quarentena");
+
+        assert!(!file.exists());
+        assert!(
+            quarantined.file_name().is_some_and(|name| name
+                .to_string_lossy()
+                .ends_with(".broken-2")
+                || name.to_string_lossy().contains(".broken-")
+                    && name.to_string_lossy().ends_with("-2")),
+            "esperava sufixo -2, obtido: {}",
+            quarantined.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&quarantined).expect("lê arquivo em quarentena"),
+            "quebrado"
+        );
     }
 
     #[test]

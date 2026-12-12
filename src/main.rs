@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Context;
-use arandu_config::{Config, export_config, import_config};
+use arandu_config::{Config, export_config, import_config, quarantine_broken_file};
 use arandu_ui::{APP_NAME, AranduApp};
 use eframe::NativeOptions;
 use eframe::egui;
@@ -73,7 +73,18 @@ fn run_import(path: &Path) -> anyhow::Result<()> {
 #[tokio::main]
 async fn run_gui() -> anyhow::Result<()> {
     let config = Config::load().unwrap_or_else(|err| {
-        eprintln!("aviso: não foi possível carregar a configuração ({err}); usando padrões");
+        let quarantined = Config::default_path()
+            .ok()
+            .and_then(|path| quarantine_broken_file(&path));
+        match &quarantined {
+            Some(path) => eprintln!(
+                "aviso: não foi possível carregar a configuração ({err}); usando padrões; arquivo preservado em {}",
+                path.display()
+            ),
+            None => eprintln!(
+                "aviso: não foi possível carregar a configuração ({err}); usando padrões"
+            ),
+        }
         Config::default()
     });
 

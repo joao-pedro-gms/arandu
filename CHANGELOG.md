@@ -4,7 +4,38 @@ Todas as mudanças notáveis do Arandu são documentadas aqui. O formato segue o
 
 ## [Unreleased]
 
-Correções e melhorias da auditoria de código de 2026-12-12 (segurança, corretude e CI) serão detalhadas aqui antes da próxima release.
+Auditoria completa de código (review pesado em todo o workspace) — correções de segurança, corretude, performance e CI, com issues #26–#41 rastreadas no GitHub.
+
+### Segurança
+
+- **Plugins**: sandbox Lua agora usa allowlist explícita de bibliotecas (`package`/`require`/`os`/`io`/`debug` indisponíveis), com caps de plugins/tamanho e deadline de wall-clock
+- **Sync de config**: importação com limites de entradas/tamanho, allowlist de itens, rejeição de archive vazio, validação dos TOMLs antes da troca e staging sem caminho previsível; exportação recusa symlinks e destino dentro da origem
+- **Git**: `stage`/`checkout` rejeitam traversal (`..`, absolutos, symlinks escapando da raiz), colisão com arquivos não rastreados e conflitos D/F; índice corrompido não é mais substituído por índice vazio; subprocesso `git` roda com ambiente sanitizado (sem `GIT_DIR` etc.)
+- **Arquivos compactados**: limites anti-bomba na extração (entradas/tamanho/total), destino dentro da origem rejeitado na criação, FIFO/não-regulares rejeitados
+- **Preview**: dimensões da imagem validadas antes do decode completo (anti pixel-bomb); arquivos FIFO não travam mais preview/hash
+
+### Corrigido
+
+- Extração de `.tar.gz`/`.tgz` volta a funcionar (antes detectada mas sempre falhava)
+- `commit` recusa índice com conflitos e commit inicial vazio; `stash_pop` por prefixo ambíguo é erro (id completo exposto)
+- Config: saves atômicos (temp + rename), campos desconhecidos no TOML são erro em vez de descarte silencioso, validação também na escrita, chaves `open_with` normalizadas
+- Keymap: `Ctrl+G` e `Ctrl+Shift+G` não colidem mais; validação detecta bindings duplicados e listas vazias
+- Nomes de arquivo não-UTF8 aparecem na listagem e no quick-open em vez de sumirem
+- Rename em lote: expansão de `{name}`/`{ext}`/`{n}` em passada única (valores inseridos não são re-substituídos)
+- UI: falhas de enfileiramento de operações são visíveis (undo não some nem menta sucesso), painéis recarregam após cancelamento/erro, abas Git não ficam obsoletas após descarte de resultado
+
+### Performance
+
+- Indexação: query normalizada uma vez por busca, seleção top-k, scorer tenta alinhamentos forward/backward com bônus camelCase
+- Cópia de arquivos em chunks com cancelamento responsivo; ordenação de diretórios sem alocação por comparação
+
+### CI / Build
+
+- Actions pinadas por SHA, `permissions: contents: read` no CI, `--locked` em todo o pipeline, cache sem gravação em PR/release, checksums `SHA256SUMS` nos releases, reexecução do release idempotente
+- Artefato macOS renomeado para `arandu-macos-arm64.tar.gz` (o binário sempre foi arm64, não universal)
+- `cargo deny` endurecido (`yanked`/`wildcards` como erro) e lockfile atualizado (fecha advisories de `url`/`serde_json`, remove yanked)
+- Lints de workspace: `expect_used`/`unwrap_used`/`panic` em warn (zero ocorrências em produção, fora o shim documentado da fila)
+- Dependabot (actions + cargo) e job de paridade de locales en × pt-BR
 
 ## [0.1.0] - 2026-11-11
 

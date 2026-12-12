@@ -18,7 +18,10 @@ mod preview;
 mod theme;
 mod util;
 
-use preview::{CsvPreview, PreviewEntry, PreviewKey, PreviewState, build_text_job};
+use preview::{
+    CsvPreview, PreviewEntry, PreviewKey, PreviewState, build_text_job, parse_csv_preview,
+    prepare_preview,
+};
 
 use panel::{PanelSide, TagCache, draw_panel};
 pub use panel::{PanelState, SortOrder, ViewMode};
@@ -26,7 +29,7 @@ pub use panel::{PanelState, SortOrder, ViewMode};
 use util::{
     accent_color, action_description, archive_notice, archive_stem, batch_renames,
     build_open_invocations, format_modified, git_error_text, home_directory, key_name,
-    parse_csv_row, status_glyph, truncate_for_display, validate_batch_renames, with_alpha,
+    status_glyph, truncate_for_display, validate_batch_renames, with_alpha,
 };
 
 use std::collections::HashMap;
@@ -1480,7 +1483,7 @@ impl AranduApp {
             self.preview.pending = None;
         }
         let entry = match result {
-            Ok(content) => PreviewEntry::Ready(Arc::new(content)),
+            Ok(entry) => entry,
             Err(error) => PreviewEntry::Failed(Arc::new(error.to_string())),
         };
         self.preview.cache.insert(key, entry);
@@ -1489,7 +1492,7 @@ impl AranduApp {
     /// Dispara (se necessário) a leitura do item focado.
     ///
     /// Diretórios não são lidos: o painel mostra apenas o card de metadados.
-    fn ensure_preview(&mut self, entry: Option<&Entry>) {
+    fn ensure_preview(&mut self, entry: Option<&Entry>, dark: bool, text_color: Color32) {
         let Some(entry) = entry else {
             return;
         };
@@ -1527,7 +1530,9 @@ impl AranduApp {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let result = request.load();
+            let result = request
+                .load()
+                .map(|content| prepare_preview(content, dark, text_color));
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -3298,7 +3303,7 @@ impl AranduApp {
                 .entries
                 .get(self.active_panel().focus)
                 .cloned();
-            self.ensure_preview(focused.as_ref());
+            self.ensure_preview(focused.as_ref(), visuals.dark_mode, visuals.text_color());
             self.draw_preview(ui, preview_rect, focused.as_ref(), &visuals);
         }
 
@@ -3907,6 +3912,49 @@ impl AranduApp {
             self.preview.scroll_key = Some(key.clone());
         }
         match self.preview.cache.get(&key) {
+            Some(PreviewEntry::ReadyText {
+                content,
+                dark: job_dark,
+                job,
+            }) => match &*content {
+                PreviewContent::Text {
+                    text,
+                    truncated,
+                    syntax_name,
+                } => {
+                    self.draw_preview_text(
+                        ui,
+                        body,
+                        &key,
+                        text,
+                        *truncated,
+                        syntax_name.as_deref(),
+                        reset_scroll,
+                        Some((job_dark, &job)),
+                    );
+                }
+                PreviewContent::Json { text, truncated } => {
+                    self.draw_preview_text(
+                        ui,
+                        body,
+                        &key,
+                        text,
+                        *truncated,
+                        Some("json"),
+                        reset_scroll,
+                        Some((job_dark, &job)),
+                    );
+                }
+                _ => {
+                    draw_preview_centered(ui, body, rust_i18n::t!("preview_loading"), visuals);
+                }
+            },
+            Some(PreviewEntry::ReadyCsv { csv, truncated }) => {
+                self.draw_preview_csv(ui, body, &csv, truncated, reset_scroll);
+            }
+            Some(PreviewEntry::ReadyImage { rgba }) => {
+                self.draw_preview_image(ui, body, &key, &rgba, visuals);
+            }
             Some(PreviewEntry::Ready(content)) => match &*content {
                 PreviewContent::Text {
                     text,
@@ -3921,6 +3969,7 @@ impl AranduApp {
                         *truncated,
                         syntax_name.as_deref(),
                         reset_scroll,
+                        None,
                     );
                 }
                 PreviewContent::Markdown { text, truncated } => {
@@ -3932,7 +3981,8 @@ impl AranduApp {
                     self.draw_preview_hex(ui, body, bytes, *truncated, reset_scroll);
                 }
                 PreviewContent::Csv { text, truncated } => {
-                    self.draw_preview_csv(ui, body, &key, text, *truncated, reset_scroll);
+                    let parsed = parse_csv_preview(text);
+                    self.draw_preview_csv(ui, body, &parsed, *truncated, reset_scroll);
                 }
                 PreviewContent::Json { text, truncated } => {
                     self.draw_preview_text(
@@ -3943,10 +3993,12 @@ impl AranduApp {
                         *truncated,
                         Some("json"),
                         reset_scroll,
+                        None,
                     );
                 }
                 PreviewContent::Image { image, .. } => {
-                    self.draw_preview_image(ui, body, &key, image, visuals);
+                    let rgba = image.to_rgba8();
+                    self.draw_preview_rgba(ui, body, &key, &rgba, visuals);
                 }
                 PreviewContent::Pdf { page, .. } => {
                     self.draw_preview_rgba(ui, body, &key, page, visuals);
@@ -3996,20 +4048,26 @@ impl AranduApp {
         truncated: bool,
         syntax_name: Option<&str>,
         reset_scroll: bool,
+        prebuilt: Option<(bool, &Arc<egui::text::LayoutJob>)>,
     ) {
         let dark = ui.visuals().dark_mode;
         let text_color = ui.visuals().text_color();
-        let job = match &self.preview.job {
-            Some((cached_key, cached_dark, cached_job))
-                if cached_key == key && *cached_dark == dark =>
-            {
-                Arc::clone(cached_job)
-            }
-            _ => {
-                let job = Arc::new(build_text_job(text, syntax_name, dark, text_color));
-                self.preview.job = Some((key.clone(), dark, Arc::clone(&job)));
-                job
-            }
+        // Job preparado no worker quando o tema não mudou desde o spawn;
+        // troca de tema reconstrói localmente (caminho anterior).
+        let job = match prebuilt {
+            Some((job_dark, job)) if job_dark == dark => Arc::clone(job),
+            _ => match &self.preview.job {
+                Some((cached_key, cached_dark, cached_job))
+                    if cached_key == key && *cached_dark == dark =>
+                {
+                    Arc::clone(cached_job)
+                }
+                _ => {
+                    let job = Arc::new(build_text_job(text, syntax_name, dark, text_color));
+                    self.preview.job = Some((key.clone(), dark, Arc::clone(&job)));
+                    job
+                }
+            },
         };
 
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
@@ -4043,23 +4101,33 @@ impl AranduApp {
             return Some(rust_i18n::t!("preview_kind_directory").to_string());
         }
         let key = PreviewKey::for_entry(entry);
-        let PreviewEntry::Ready(content) = self.preview.cache.get(&key)? else {
-            return None;
-        };
-        Some(match &*content {
-            PreviewContent::Text { .. } => rust_i18n::t!("preview_kind_text").to_string(),
-            PreviewContent::Markdown { .. } => rust_i18n::t!("preview_kind_markdown").to_string(),
-            PreviewContent::Hex { .. } => rust_i18n::t!("preview_kind_hex").to_string(),
-            PreviewContent::Csv { .. } => rust_i18n::t!("preview_kind_csv").to_string(),
-            PreviewContent::Json { .. } => rust_i18n::t!("preview_kind_json").to_string(),
-            PreviewContent::Image { .. } => rust_i18n::t!("preview_kind_image").to_string(),
-            PreviewContent::Pdf { page_count, .. } => format!(
+        let cached = self.preview.cache.get(&key)?;
+        let content_label = |content: &PreviewContent| match content {
+            PreviewContent::Text { .. } => Some(rust_i18n::t!("preview_kind_text").to_string()),
+            PreviewContent::Markdown { .. } => {
+                Some(rust_i18n::t!("preview_kind_markdown").to_string())
+            }
+            PreviewContent::Hex { .. } => Some(rust_i18n::t!("preview_kind_hex").to_string()),
+            PreviewContent::Csv { .. } => Some(rust_i18n::t!("preview_kind_csv").to_string()),
+            PreviewContent::Json { .. } => Some(rust_i18n::t!("preview_kind_json").to_string()),
+            PreviewContent::Image { .. } => Some(rust_i18n::t!("preview_kind_image").to_string()),
+            PreviewContent::Pdf { page_count, .. } => Some(format!(
                 "{} — {}",
                 rust_i18n::t!("preview_kind_pdf"),
                 rust_i18n::t!("preview_pdf_pages", count => *page_count)
-            ),
-            PreviewContent::Unsupported { .. } => return None,
-        })
+            )),
+            PreviewContent::Unsupported { .. } => None,
+        };
+        match &cached {
+            PreviewEntry::Ready(content) | PreviewEntry::ReadyText { content, .. } => {
+                content_label(content)
+            }
+            PreviewEntry::ReadyCsv { .. } => Some(rust_i18n::t!("preview_kind_csv").to_string()),
+            PreviewEntry::ReadyImage { .. } => {
+                Some(rust_i18n::t!("preview_kind_image").to_string())
+            }
+            PreviewEntry::Failed(_) => None,
+        }
     }
 
     fn draw_preview_markdown(
@@ -4140,49 +4208,12 @@ impl AranduApp {
         &mut self,
         ui: &mut Ui,
         body: Rect,
-        key: &PreviewKey,
-        text: &str,
+        parsed: &CsvPreview,
         truncated: bool,
         reset_scroll: bool,
     ) {
-        // Parseia só quando a chave do preview muda; o desenho abaixo é
-        // virtualizado e não depende do número total de linhas.
-        if self
-            .preview
-            .csv
-            .as_ref()
-            .is_none_or(|(cached_key, _)| cached_key != key)
-        {
-            let mut lines = text.lines();
-            let (headers, rows, capped) = match lines.next() {
-                Some(header) => {
-                    let delimiter = if header.contains('\t') && !header.contains(',') {
-                        '\t'
-                    } else {
-                        ','
-                    };
-                    let mut rows: Vec<Vec<String>> = lines
-                        .take(CSV_MAX_ROWS + 1)
-                        .map(|line| parse_csv_row(line, delimiter))
-                        .collect();
-                    let capped = rows.len() > CSV_MAX_ROWS;
-                    rows.truncate(CSV_MAX_ROWS);
-                    (parse_csv_row(header, delimiter), rows, capped)
-                }
-                None => (Vec::new(), Vec::new(), false),
-            };
-            self.preview.csv = Some((
-                key.clone(),
-                CsvPreview {
-                    headers,
-                    rows,
-                    capped,
-                },
-            ));
-        }
-        let Some((_, parsed)) = self.preview.csv.as_ref() else {
-            return;
-        };
+        // O parse roda na thread de leitura (ver prepare_preview); o desenho
+        // é virtualizado e não depende do número total de linhas.
 
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             if truncated {
@@ -4235,26 +4266,12 @@ impl AranduApp {
         ui: &mut Ui,
         body: Rect,
         key: &PreviewKey,
-        image: &image::DynamicImage,
+        rgba: &image::RgbaImage,
         visuals: &egui::Visuals,
     ) {
-        // A conversão é cara (decodifica todos os pixels); reaproveita o RGBA
-        // enquanto a chave do preview não mudar.
-        let cached = self
-            .preview
-            .image
-            .as_ref()
-            .filter(|(cached_key, _)| cached_key == key)
-            .map(|(_, rgba)| Arc::clone(rgba));
-        let rgba = match cached {
-            Some(rgba) => rgba,
-            None => {
-                let rgba = Arc::new(image.to_rgba8());
-                self.preview.image = Some((key.clone(), Arc::clone(&rgba)));
-                rgba
-            }
-        };
-        self.draw_preview_rgba(ui, body, key, &rgba, visuals);
+        // O decode para RGBA roda na thread de leitura (ver prepare_preview);
+        // aqui só a textura (cacheada por chave em draw_preview_rgba).
+        self.draw_preview_rgba(ui, body, key, rgba, visuals);
     }
 
     fn draw_preview_rgba(
@@ -5507,10 +5524,15 @@ impl AranduApp {
     fn preview_text(&self) -> Option<String> {
         let key = self.focused_preview_key()?;
         match self.preview.cache.get(&key)? {
+            PreviewEntry::ReadyText { content, .. } => match &*content {
+                PreviewContent::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            },
             PreviewEntry::Ready(content) => match &*content {
                 PreviewContent::Text { text, .. } => Some(text.clone()),
                 _ => None,
             },
+            PreviewEntry::ReadyCsv { .. } | PreviewEntry::ReadyImage { .. } => None,
             PreviewEntry::Failed(_) => None,
         }
     }
@@ -5524,6 +5546,9 @@ impl AranduApp {
                 PreviewContent::Markdown { text, .. } => Some(text.clone()),
                 _ => None,
             },
+            PreviewEntry::ReadyText { .. }
+            | PreviewEntry::ReadyCsv { .. }
+            | PreviewEntry::ReadyImage { .. } => None,
             PreviewEntry::Failed(_) => None,
         }
     }
@@ -5581,8 +5606,8 @@ mod tests {
     use super::util::{parse_hex_color, visible_breadcrumb};
     use super::{
         AranduApp, BatchRenameDialog, GitAction, GitConfirm, GitTab, IndexScanStatus, OpenExecutor,
-        PanelSide, PanelState, PreviewContent, PreviewKey, ViewMode, action_description,
-        build_open_invocations, format_modified,
+        PanelSide, PanelState, PreviewContent, PreviewEntry, PreviewKey, ViewMode,
+        action_description, build_open_invocations, format_modified,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -6520,10 +6545,10 @@ mod tests {
     #[test]
     fn parse_csv_row_handles_quotes_and_delimiter() {
         assert_eq!(
-            super::parse_csv_row("a,\"b,c\",\"d\"\"e\"", ','),
+            super::util::parse_csv_row("a,\"b,c\",\"d\"\"e\"", ','),
             vec!["a", "b,c", "d\"e"]
         );
-        assert_eq!(super::parse_csv_row("a\tb", '\t'), vec!["a", "b"]);
+        assert_eq!(super::util::parse_csv_row("a\tb", '\t'), vec!["a", "b"]);
     }
 
     fn preview_app_for(name: &str, bytes: &[u8]) -> (tempfile::TempDir, AranduApp) {
@@ -6614,13 +6639,13 @@ mod tests {
             .cloned()
             .expect("b.txt listado");
 
-        app.ensure_preview(Some(&a));
+        app.ensure_preview(Some(&a), true, egui::Color32::WHITE);
         let first_generation = app.preview.generation;
         let first_cancel = Arc::clone(&app.preview.cancel);
         let key_a = PreviewKey::for_entry(&a);
 
         // Troca rápida: a requisição anterior é cancelada e substituída.
-        app.ensure_preview(Some(&b));
+        app.ensure_preview(Some(&b), true, egui::Color32::WHITE);
         assert_eq!(app.preview.generation, first_generation + 1);
         assert_eq!(
             app.preview.pending.as_ref(),
@@ -6638,11 +6663,11 @@ mod tests {
             .send((
                 first_generation,
                 key_a.clone(),
-                Ok(PreviewContent::Text {
+                Ok(PreviewEntry::Ready(Arc::new(PreviewContent::Text {
                     text: "obsoleto".to_owned(),
                     truncated: false,
                     syntax_name: None,
-                }),
+                }))),
             ))
             .expect("envia resposta obsoleta");
         app.pump_preview();

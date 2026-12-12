@@ -201,6 +201,9 @@ struct TagCache {
     map: HashMap<String, Vec<String>>,
 }
 
+/// Resultado de uma recarga assíncrona de painel: geração, diretório e entradas.
+type PanelLoad = (u64, PathBuf, Result<Vec<Entry>, CoreError>);
+
 /// Estado de um painel.
 pub struct PanelState {
     /// Diretório atual do painel.
@@ -242,6 +245,12 @@ pub struct PanelState {
     pending_scroll: Option<f32>,
     /// Incrementada a cada recarga; invalida caches derivados das entradas.
     entries_generation: u64,
+    /// Geração da última recarga assíncrona pedida.
+    load_generation: u64,
+    /// Recarga assíncrona em voo: `(geração, diretório, resultado)`.
+    load_receiver: Option<Receiver<PanelLoad>>,
+    /// Caminho a focar quando a recarga em voo for aplicada (quick-open).
+    pending_reveal: Option<PathBuf>,
 }
 
 impl PanelState {
@@ -262,8 +271,13 @@ impl PanelState {
             viewport_h: 0.0,
             pending_scroll: None,
             entries_generation: 0,
+            load_generation: 0,
+            load_receiver: None,
+            pending_reveal: None,
         };
-        panel.reload();
+        // Carga inicial síncrona na startup (os testes diretos de painel
+        // assumem entradas prontas); recargas posteriores são assíncronas.
+        panel.reload_sync();
         panel
     }
 
@@ -274,9 +288,32 @@ impl PanelState {
     /// `selected` é recalculado a partir do caminho anteriormente primário
     /// (ou do restante mais recente no histórico). O foco continua sendo
     /// apenas grampeado por índice ao tamanho da nova listagem.
+    /// Recarga síncrona (usada só na carga inicial do painel).
+    fn reload_sync(&mut self) {
+        let result = list_dir(&self.cwd);
+        self.apply_load(result);
+    }
+
+    /// Recarga assíncrona: dispara `list_dir` em background e mantém as
+    /// entradas atuais visíveis até o resultado ser aplicado por
+    /// [`Self::pump_load`]. Nunca bloqueia a thread de UI.
     fn reload(&mut self) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        let dir = self.cwd.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.load_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = list_dir(&dir);
+            let _ = sender.send((generation, dir, result));
+        });
+    }
+
+    /// Aplica o resultado de uma recarga (seja ela síncrona ou drenada do
+    /// canal assíncrono), retendo a seleção por caminho.
+    fn apply_load(&mut self, result: Result<Vec<Entry>, CoreError>) {
         self.entries_generation = self.entries_generation.wrapping_add(1);
-        match list_dir(&self.cwd) {
+        match result {
             Ok(entries) => {
                 let previous_selected = self
                     .selected
@@ -331,6 +368,34 @@ impl PanelState {
                 self.focus = 0;
             }
         }
+        if let Some(target) = self.pending_reveal.take()
+            && let Some(index) = self.entries.iter().position(|entry| entry.path == target)
+        {
+            self.select(index, false);
+            self.ensure_focus_visible();
+        }
+    }
+
+    /// Drena a recarga assíncrona em voo, se houver resultado pronto.
+    /// Resultados de uma geração/diretório superado são descartados.
+    fn pump_load(&mut self) {
+        let Some(receiver) = self.load_receiver.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.load_receiver = None;
+                return;
+            }
+        };
+        self.load_receiver = None;
+        let (generation, dir, entries) = result;
+        if generation != self.load_generation || dir != self.cwd {
+            return;
+        }
+        self.apply_load(entries);
     }
 
     /// Navega para um diretório, recarregando a listagem.
@@ -361,6 +426,9 @@ impl PanelState {
         if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
             self.select(index, false);
             self.ensure_focus_visible();
+        } else if self.load_receiver.is_some() {
+            // A listagem do diretório ainda está em voo: focar quando aplicar.
+            self.pending_reveal = Some(path.to_path_buf());
         }
     }
 
@@ -837,6 +905,55 @@ type BranchesRefresh = (PathBuf, Result<Vec<BranchInfo>, String>);
 /// Resultado de uma consulta de stashes: diretório consultado + entradas.
 type StashesRefresh = (PathBuf, Result<Vec<StashInfo>, String>);
 
+/// Mutação Git executada fora da thread de UI (issue #36).
+#[derive(Clone, Debug)]
+enum GitAction {
+    Stage { paths: Vec<PathBuf>, stage: bool },
+    Commit(String),
+    Checkout(String),
+    CreateBranch(String),
+    DeleteBranch(String),
+    StashPush(String),
+    StashPop(String),
+}
+
+/// Falha de uma mutação Git, já localizada para exibição.
+struct GitActionFailure {
+    message: String,
+    not_repo: bool,
+}
+
+/// Resultado de uma mutação Git: diretório alvo, ação e desfecho.
+type GitActionResult = (PathBuf, GitAction, Result<(), GitActionFailure>);
+
+/// Executa `action` contra o repositório de `dir` fora da thread de UI,
+/// mapeando erros via [`git_error_text`].
+fn run_git_action(dir: &Path, action: &GitAction) -> Result<(), GitActionFailure> {
+    let Some(repo) = Repo::discover(dir) else {
+        return Err(GitActionFailure {
+            message: git_error_text(&GitError::NotARepository),
+            not_repo: true,
+        });
+    };
+    let result = match action {
+        GitAction::Stage { paths, stage: true } => repo.stage(paths),
+        GitAction::Stage {
+            paths,
+            stage: false,
+        } => repo.unstage(paths),
+        GitAction::Commit(message) => repo.commit(message).map(|_| ()),
+        GitAction::Checkout(name) => repo.checkout(name),
+        GitAction::CreateBranch(name) => repo.create_branch(name),
+        GitAction::DeleteBranch(name) => repo.delete_branch(name),
+        GitAction::StashPush(message) => repo.stash_push(message),
+        GitAction::StashPop(id) => repo.stash_pop(id),
+    };
+    result.map_err(|error| GitActionFailure {
+        message: git_error_text(&error),
+        not_repo: false,
+    })
+}
+
 /// Diálogo de criação de branch (N na aba Branches).
 struct BranchDialog {
     name: String,
@@ -903,6 +1020,8 @@ struct GitState {
     action_error: Option<String>,
     /// Consulta em andamento.
     receiver: Option<Receiver<(PathBuf, GitRefresh)>>,
+    /// Mutação Git em andamento (no máximo uma por vez).
+    action_receiver: Option<Receiver<GitActionResult>>,
     /// Commits carregados para a aba Log.
     log: Vec<CommitInfo>,
     /// Grafo ASCII correspondente a `log`.
@@ -1312,6 +1431,8 @@ impl AranduApp {
             self.initialized = true;
         }
 
+        self.left.pump_load();
+        self.right.pump_load();
         self.pump_queue();
         self.pump_preview();
         self.pump_checksums();
@@ -1333,10 +1454,13 @@ impl AranduApp {
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        if self.compress_job.is_some()
+        if self.left.load_receiver.is_some()
+            || self.right.load_receiver.is_some()
+            || self.compress_job.is_some()
             || self.extract_job.is_some()
             || self.batch_rename_job.is_some()
             || self.git.receiver.is_some()
+            || self.git.action_receiver.is_some()
             || self.git.log_receiver.is_some()
             || self.git.blame_receiver.is_some()
             || self.git.branches_receiver.is_some()
@@ -2791,6 +2915,7 @@ impl AranduApp {
 
     /// Drena o resultado da consulta de status sem bloquear a UI.
     fn pump_git(&mut self) {
+        self.pump_git_action();
         self.pump_git_log();
         self.pump_git_blame();
         self.pump_git_branches();
@@ -2993,22 +3118,88 @@ impl AranduApp {
             .collect()
     }
 
-    /// Executa stage (`stage = true`) ou unstage de um caminho e atualiza.
-    fn git_toggle(&mut self, path: PathBuf, stage: bool) {
+    /// Dispara uma mutação Git em background. No máximo uma em voo: novas
+    /// tentativas são ignoradas enquanto houver uma pendente. Retorna
+    /// `true` se o trabalho foi enfileirado.
+    fn spawn_git_action(&mut self, action: GitAction) -> bool {
+        if self.git.action_receiver.is_some() {
+            return false;
+        }
         let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
+        let (sender, receiver) = mpsc::channel();
+        self.git.action_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = run_git_action(&dir, &action);
+            let _ = sender.send((dir, action, result));
+        });
+        true
+    }
+
+    /// Drena o resultado da mutação Git em background e aplica o desfecho:
+    /// sucesso recarrega o diretório atual; erro vira `action_error` (status/
+    /// commit) ou aviso modal/diálogo, conforme a ação. Se o diretório alvo
+    /// mudou enquanto a mutação rodava, o resultado ainda é reportado, mas
+    /// o refresh olha o diretório atual (leituras descartam o obsoleto).
+    fn pump_git_action(&mut self) {
+        let Some(receiver) = self.git.action_receiver.as_ref() else {
             return;
         };
-        let paths = [path];
-        let outcome = if stage {
-            repo.stage(&paths)
-        } else {
-            repo.unstage(&paths)
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.git.action_receiver = None;
+                return;
+            }
         };
-        self.git.action_error = outcome.err().map(|error| git_error_text(&error));
+        self.git.action_receiver = None;
+        let (dir, action, outcome) = result;
+        let dir_unchanged = self.git_target_dir() == dir;
+        match outcome {
+            Ok(()) => match &action {
+                GitAction::Stage { .. } => self.git.action_error = None,
+                GitAction::Commit(message) => {
+                    self.git.action_error = None;
+                    if dir_unchanged && self.git.commit_message.trim() == message {
+                        self.git.commit_message.clear();
+                    }
+                }
+                GitAction::CreateBranch(_) => self.git.branch_dialog = None,
+                GitAction::Checkout(_) | GitAction::StashPush(_) | GitAction::StashPop(_) => {
+                    self.git.notice = None;
+                    self.reload_dir(&dir);
+                }
+                GitAction::DeleteBranch(_) => {}
+            },
+            Err(failure) => {
+                if failure.not_repo && dir_unchanged {
+                    self.git.not_repo = true;
+                    self.git.set_status(None);
+                }
+                match &action {
+                    GitAction::Stage { .. } | GitAction::Commit(_) => {
+                        self.git.action_error = Some(failure.message);
+                    }
+                    GitAction::CreateBranch(_) => {
+                        if let Some(dialog) = self.git.branch_dialog.as_mut() {
+                            dialog.error = Some(failure.message);
+                        } else {
+                            self.git.notice = Some(failure.message);
+                        }
+                    }
+                    _ => self.git.notice = Some(failure.message),
+                }
+            }
+        }
         self.request_git_refresh(true);
+    }
+
+    /// Executa stage (`stage = true`) ou unstage de um caminho e atualiza.
+    fn git_toggle(&mut self, path: PathBuf, stage: bool) {
+        self.spawn_git_action(GitAction::Stage {
+            paths: vec![path],
+            stage,
+        });
     }
 
     /// Cria um commit com a mensagem digitada e o index atual.
@@ -3017,102 +3208,34 @@ impl AranduApp {
         if message.is_empty() {
             return;
         }
-        let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
-            return;
-        };
-        match repo.commit(&message) {
-            Ok(_) => {
-                self.git.commit_message.clear();
-                self.git.action_error = None;
-                self.request_git_refresh(true);
-            }
-            Err(error) => self.git.action_error = Some(git_error_text(&error)),
-        }
+        self.spawn_git_action(GitAction::Commit(message));
     }
 
     /// Faz checkout da branch selecionada e recarrega o painel.
     fn git_checkout(&mut self, name: &str) {
-        let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
-            return;
-        };
-        match repo.checkout(name) {
-            Ok(()) => {
-                self.git.notice = None;
-                self.reload_dir(&dir);
-                self.request_git_refresh(true);
-            }
-            Err(error) => self.git.notice = Some(git_error_text(&error)),
-        }
+        self.spawn_git_action(GitAction::Checkout(name.to_owned()));
     }
 
-    /// Cria uma branch no HEAD atual. Retorna o erro para o diálogo exibir.
-    fn git_create_branch(&mut self, name: &str) -> Result<(), String> {
-        let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
-            return Err(git_error_text(&GitError::NotARepository));
-        };
-        repo.create_branch(name)
-            .map_err(|error| git_error_text(&error))?;
-        self.request_git_refresh(true);
-        Ok(())
+    /// Cria uma branch no HEAD atual. O diálogo fica aberto até o resultado
+    /// assíncrono: sucesso o fecha (via `pump_git_action`), erro vai para
+    /// `dialog.error`. Retorna `true` se o trabalho foi enfileirado.
+    fn git_create_branch(&mut self, name: &str) -> bool {
+        self.spawn_git_action(GitAction::CreateBranch(name.to_owned()))
     }
 
-    /// Exclui uma branch e recarrega a lista.
-    fn git_delete_branch(&mut self, name: &str) -> Result<(), String> {
-        let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
-            return Err(git_error_text(&GitError::NotARepository));
-        };
-        repo.delete_branch(name)
-            .map_err(|error| git_error_text(&error))?;
-        self.request_git_refresh(true);
-        Ok(())
+    /// Exclui uma branch e recarrega a lista. Retorna `true` se enfileirado.
+    fn git_delete_branch(&mut self, name: &str) -> bool {
+        self.spawn_git_action(GitAction::DeleteBranch(name.to_owned()))
     }
 
     /// Guarda as mudanças atuais num stash.
     fn git_stash_push(&mut self, message: &str) {
-        let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
-            return;
-        };
-        match repo.stash_push(message) {
-            Ok(()) => {
-                self.git.notice = None;
-                self.reload_dir(&dir);
-                self.request_git_refresh(true);
-            }
-            Err(error) => self.git.notice = Some(git_error_text(&error)),
-        }
+        self.spawn_git_action(GitAction::StashPush(message.to_owned()));
     }
 
     /// Reaplica o stash indicado e o remove da pilha.
     fn git_stash_pop(&mut self, id: &str) {
-        let dir = self.git_target_dir();
-        let Some(repo) = Repo::discover(&dir) else {
-            self.git.not_repo = true;
-            self.git.set_status(None);
-            return;
-        };
-        match repo.stash_pop(id) {
-            Ok(()) => {
-                self.git.notice = None;
-                self.reload_dir(&dir);
-                self.request_git_refresh(true);
-            }
-            Err(error) => self.git.notice = Some(git_error_text(&error)),
-        }
+        self.spawn_git_action(GitAction::StashPop(id.to_owned()));
     }
 
     /// Recarrega os painéis que estão exibindo `dir`.
@@ -4070,7 +4193,9 @@ impl AranduApp {
                 let response = ui.add(editor);
                 self.git.commit_focused = response.has_focus();
 
-                let enabled = has_staged && !self.git.commit_message.trim().is_empty();
+                let enabled = has_staged
+                    && !self.git.commit_message.trim().is_empty()
+                    && self.git.action_receiver.is_none();
                 let button =
                     ui.add_enabled(enabled, egui::Button::new(rust_i18n::t!("git_commit")));
                 if button.clicked() {
@@ -5481,8 +5606,12 @@ impl AranduApp {
                 if name.is_empty() {
                     dialog.error = Some(rust_i18n::t!("git_branch_name_empty").to_string());
                     self.git.branch_dialog = Some(dialog);
-                } else if let Err(error) = self.git_create_branch(&name) {
-                    dialog.error = Some(error);
+                } else {
+                    // Assíncrono: o diálogo permanece aberto (sem erro) até
+                    // `pump_git_action` fechá-lo no sucesso ou preencher
+                    // `dialog.error` na falha. Se já há mutação em voo, a
+                    // tentativa é ignorada e o diálogo segue como está.
+                    self.git_create_branch(&name);
                     self.git.branch_dialog = Some(dialog);
                 }
             } else if !cancel {
@@ -5592,9 +5721,7 @@ impl AranduApp {
                 match pending {
                     GitConfirm::CheckoutBranch(name) => self.git_checkout(&name),
                     GitConfirm::DeleteBranch(name) => {
-                        if let Err(error) = self.git_delete_branch(&name) {
-                            self.git.notice = Some(error);
-                        }
+                        self.git_delete_branch(&name);
                     }
                     GitConfirm::PopStash(id) => self.git_stash_pop(&id),
                 }
@@ -7143,9 +7270,9 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::{
-        AranduApp, BatchRenameDialog, GitConfirm, GitTab, IndexScanStatus, OpenExecutor, PanelSide,
-        PreviewContent, PreviewKey, ViewMode, action_description, build_open_invocations,
-        format_modified, parse_hex_color, visible_breadcrumb,
+        AranduApp, BatchRenameDialog, GitAction, GitConfirm, GitTab, IndexScanStatus, OpenExecutor,
+        PanelSide, PanelState, PreviewContent, PreviewKey, ViewMode, action_description,
+        build_open_invocations, format_modified, parse_hex_color, visible_breadcrumb,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -7200,6 +7327,21 @@ mod tests {
         run_git(dir, &["init", "-b", "main"]);
         run_git(dir, &["config", "user.name", "Teste"]);
         run_git(dir, &["config", "user.email", "teste@example.com"]);
+    }
+
+    /// Espera a recarga assíncrona do painel ser aplicada via `pump_load`.
+    fn settle_panel_load(panel: &mut PanelState) {
+        for _ in 0..200 {
+            if panel.load_receiver.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            panel.pump_load();
+        }
+        assert!(
+            panel.load_receiver.is_none(),
+            "recarga assíncrona deveria terminar"
+        );
     }
 
     fn fixture_app() -> (tempfile::TempDir, AranduApp) {
@@ -7280,6 +7422,58 @@ mod tests {
         harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::G);
         harness.run_steps(1);
         assert!(!harness.state().git.visible);
+    }
+
+    #[test]
+    fn git_mutation_runs_in_background_and_guards_in_flight() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        init_git_repo(dir.path());
+        fs::write(dir.path().join("novo.txt"), b"conteudo").expect("cria arquivo");
+
+        let mut app = AranduApp::new_at(Config::default(), dir.path());
+        app.git.visible = true;
+        app.request_git_refresh(true);
+        for _ in 0..200 {
+            if app.git.status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            app.pump_git();
+        }
+        assert!(app.git.status.is_some(), "status não carregou");
+
+        // Stage via ação assíncrona: retorna de imediato com trabalho em voo
+        // e uma segunda tentativa é ignorada enquanto ele não termina.
+        let path = dir.path().join("novo.txt");
+        app.git_toggle(path.clone(), true);
+        assert!(
+            app.git.action_receiver.is_some(),
+            "mutação deveria voar em background"
+        );
+        assert!(
+            !app.spawn_git_action(GitAction::Stage {
+                paths: vec![path],
+                stage: false,
+            }),
+            "segunda mutação em voo deve ser ignorada"
+        );
+
+        let mut staged = false;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            app.pump_git();
+            if app
+                .git
+                .status
+                .as_ref()
+                .is_some_and(|status| status.staged.len() == 1 && status.untracked.is_empty())
+            {
+                staged = true;
+                break;
+            }
+        }
+        assert!(staged, "arquivo deveria terminar preparado após o pump");
+        assert!(app.git.action_receiver.is_none());
     }
 
     #[test]
@@ -8193,6 +8387,7 @@ mod tests {
             "erro do sistema preservado"
         );
         assert!(dir.path().join("novo.txt").exists());
+        settle_panel_load(&mut app.left);
         assert!(
             app.left
                 .entries
@@ -8223,6 +8418,7 @@ mod tests {
         // Novo arquivo que ordena antes dos selecionados desloca os índices.
         fs::write(dir.path().join("a.txt"), b"y").expect("cria arquivo");
         app.left.reload();
+        settle_panel_load(&mut app.left);
 
         assert_eq!(
             app.left.selected_paths(),
@@ -8236,6 +8432,7 @@ mod tests {
         // Arquivo selecionado que some sai da seleção no próximo reload.
         fs::remove_file(dir.path().join("d.txt")).expect("remove arquivo");
         app.left.reload();
+        settle_panel_load(&mut app.left);
         assert_eq!(app.left.selected_paths(), vec![before[0].clone()]);
     }
 
@@ -8769,6 +8966,7 @@ mod tests {
         arandu_core::archive::create_zip(&[dir.path().join("fixture-file.txt")], &archive)
             .expect("cria o zip de teste");
         app.right.reload();
+        settle_panel_load(&mut app.right);
 
         let index = app
             .right

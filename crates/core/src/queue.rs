@@ -5,9 +5,10 @@
 //! Uma operação é processada por vez, cancelamento é cooperativo entre
 //! arquivos e o stack de undo guarda as operações desfazíveis.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -49,11 +50,23 @@ pub enum QueueError {
     /// A thread da fila encerrou.
     #[error("fila de operações encerrada")]
     Closed,
+
+    /// O canal de comandos está cheio (limite de pendentes atingido).
+    #[error("fila de operações cheia")]
+    Full,
+
+    /// Falha ao iniciar a thread da fila.
+    #[error("falha ao iniciar a fila de operações: {0}")]
+    SpawnFailed(String),
 }
+
+/// Limite de operações pendentes no canal de comandos: `enqueue` falha com
+/// [`QueueError::Full`] em vez de acumular memória sem bound.
+pub const MAX_PENDING_OPS: usize = 128;
 
 /// Fila sequencial em background.
 pub struct OpQueue {
-    tx: Option<Sender<Op>>,
+    tx: Option<SyncSender<Op>>,
     rx: Receiver<QueueEvent>,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -61,8 +74,24 @@ pub struct OpQueue {
 
 impl OpQueue {
     /// Cria a fila e inicia a thread dedicada.
+    ///
+    /// # Panics
+    ///
+    /// Entra em pânico se a thread não puder ser iniciada; prefira
+    /// [`OpQueue::try_new`] quando precisar tratar essa falha.
+    // Shim de compatibilidade: o caminho falível é `try_new`.
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
-        let (op_tx, op_rx) = mpsc::channel();
+        Self::try_new().expect("iniciar thread da fila de operações")
+    }
+
+    /// Cria a fila e inicia a thread dedicada, reportando falha de spawn.
+    pub fn try_new() -> Result<Self, QueueError> {
+        // Canal de comandos limitado: `enqueue` usa `try_send` e falha com
+        // `Full` em vez de crescer sem bound. O canal de eventos permanece
+        // ilimitado de propósito: eventos terminais (Done/Cancelled/
+        // FinishedQueue) nunca podem ser descartados por fila cheia.
+        let (op_tx, op_rx) = mpsc::sync_channel(MAX_PENDING_OPS);
         let (event_tx, event_rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
@@ -70,23 +99,23 @@ impl OpQueue {
         let worker = thread::Builder::new()
             .name(String::from("arandu-ops"))
             .spawn(move || worker_loop(op_rx, event_tx, worker_cancel))
-            .expect("iniciar thread da fila de operações");
+            .map_err(|err| QueueError::SpawnFailed(err.to_string()))?;
 
-        Self {
+        Ok(Self {
             tx: Some(op_tx),
             rx: event_rx,
             cancel,
             worker: Some(worker),
-        }
+        })
     }
 
     /// Enfileira uma operação.
     pub fn enqueue(&self, op: Op) -> Result<(), QueueError> {
-        self.tx
-            .as_ref()
-            .ok_or(QueueError::Closed)?
-            .send(op)
-            .map_err(|_| QueueError::Closed)
+        match self.tx.as_ref().ok_or(QueueError::Closed)?.try_send(op) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(QueueError::Full),
+            Err(TrySendError::Disconnected(_)) => Err(QueueError::Closed),
+        }
     }
 
     /// Pede o cancelamento da operação corrente; as pendentes são descartadas.
@@ -123,7 +152,8 @@ impl Drop for OpQueue {
 }
 
 fn worker_loop(rx: Receiver<Op>, tx: Sender<QueueEvent>, cancel: Arc<AtomicBool>) {
-    let mut idle_announced = false;
+    // Começa anunciado: nada de `FinishedQueue` fantasma antes da 1ª operação.
+    let mut idle_announced = true;
 
     loop {
         let op = if idle_announced {
@@ -168,7 +198,7 @@ fn worker_loop(rx: Receiver<Op>, tx: Sender<QueueEvent>, cancel: Arc<AtomicBool>
 /// Pilha de operações desfazíveis, com limite configurável.
 #[derive(Debug)]
 pub struct UndoStack {
-    items: Vec<CompletedOp>,
+    items: VecDeque<CompletedOp>,
     limit: usize,
 }
 
@@ -176,7 +206,7 @@ impl UndoStack {
     /// Cria a pilha com `limit` entradas (mínimo 1).
     pub fn new(limit: usize) -> Self {
         Self {
-            items: Vec::new(),
+            items: VecDeque::new(),
             limit: limit.max(1),
         }
     }
@@ -184,14 +214,14 @@ impl UndoStack {
     /// Empilha uma operação concluída, descartando a mais antiga no limite.
     pub fn push(&mut self, completed: CompletedOp) {
         if self.items.len() >= self.limit {
-            self.items.remove(0);
+            self.items.pop_front();
         }
-        self.items.push(completed);
+        self.items.push_back(completed);
     }
 
     /// Remove e devolve a operação mais recente.
     pub fn pop(&mut self) -> Option<CompletedOp> {
-        self.items.pop()
+        self.items.pop_back()
     }
 
     /// Quantidade de operações desfazíveis.
@@ -284,14 +314,18 @@ mod tests {
     }
 
     #[test]
-    fn finished_queue_is_announced_when_idle() {
+    fn no_phantom_finished_queue_before_first_op() {
         let queue = OpQueue::new();
-        let events = drain_until(&queue, |event| matches!(event, QueueEvent::FinishedQueue));
+        // Sem nenhuma operação, a fila não anuncia FinishedQueue fantasma.
         assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, QueueEvent::FinishedQueue))
+            queue.recv_timeout(Duration::from_millis(300)).is_none(),
+            "nenhum evento antes da primeira operação"
         );
+    }
+
+    #[test]
+    fn try_new_creates_usable_queue() {
+        let _queue = super::OpQueue::try_new().expect("try_new cria a fila");
     }
 
     #[test]
@@ -300,7 +334,7 @@ mod tests {
         let destination = dir.path().join("destino");
         fs::create_dir(&destination).expect("cria destino");
         let queue = OpQueue::new();
-        drain_until(&queue, |event| matches!(event, QueueEvent::FinishedQueue));
+        assert!(queue.recv_timeout(Duration::from_millis(300)).is_none());
 
         queue
             .enqueue(Op::new(OpKind::Copy, &source, Some(destination)))

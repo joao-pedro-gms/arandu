@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use pdfrum::{Deadline, Document, Limits, OpenOptions, RenderOptions, VelloCpuBackend};
 use thiserror::Error;
 
@@ -30,6 +30,11 @@ const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Teto de pixels após decodificar (evita explosão de memória).
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+
+/// Teto absoluto de `max_bytes` aceito por [`load_preview`] (64 MiB): valores
+/// maiores são clampados para este teto, evitando alocações descontroladas
+/// por um chamador descuidado.
+pub const MAX_PREVIEW_CEILING: usize = 64 * 1024 * 1024;
 
 /// PDFs maiores que este limite não são abertos (o formato é lido inteiro).
 const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
@@ -264,6 +269,7 @@ pub fn load_preview(
     max_bytes: usize,
 ) -> Result<PreviewContent, PreviewError> {
     let path = path.as_ref();
+    let max_bytes = max_bytes.min(MAX_PREVIEW_CEILING);
     let metadata = std::fs::metadata(path).map_err(|source| PreviewError::Io {
         path: path.to_path_buf(),
         source,
@@ -272,6 +278,12 @@ pub fn load_preview(
     if metadata.is_dir() {
         return Ok(PreviewContent::Unsupported {
             reason: UnsupportedReason::Directory,
+        });
+    }
+    if !metadata.is_file() {
+        // FIFO/socket/device: abrir poderia bloquear indefinidamente.
+        return Ok(PreviewContent::Unsupported {
+            reason: UnsupportedReason::Binary,
         });
     }
 
@@ -297,18 +309,44 @@ fn load_image(path: &Path, size: u64) -> Result<PreviewContent, PreviewError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let image = image::open(path).map_err(|source| PreviewError::ImageDecoding {
+
+    // Dimensões ANTES de decodificar: um PNG pequeno pode declarar dimensões
+    // gigantes (bomba de descompressão). `into_dimensions` lê só o cabeçalho.
+    // A leitura de dimensões roda sem `max_alloc` para o próprio teto de
+    // pixels decidir (TooLarge) em vez de um erro de alocação do decoder.
+    let mut probe = ImageReader::open(path).map_err(|source| PreviewError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-
-    // Uma imagem compactada pequena pode expandir para centenas de MiB. O teto
-    // de pixels evita alocar uma textura absurda na UI.
-    if u64::from(image.width()) * u64::from(image.height()) > MAX_IMAGE_PIXELS {
+    probe.set_format(format);
+    probe.limits(image::Limits::no_limits());
+    let (width, height) =
+        probe
+            .into_dimensions()
+            .map_err(|source| PreviewError::ImageDecoding {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Ok(PreviewContent::Unsupported {
             reason: UnsupportedReason::TooLarge,
         });
     }
+
+    let mut reader = ImageReader::open(path).map_err(|source| PreviewError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    reader.set_format(format);
+    let mut limits = image::Limits::no_limits();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(4));
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|source| PreviewError::ImageDecoding {
+            path: path.to_path_buf(),
+            source,
+        })?;
 
     Ok(PreviewContent::Image { image, format })
 }
@@ -847,6 +885,76 @@ mod tests {
 
         let error = load_preview(&path, MAX_PREVIEW_BYTES).expect_err("deve falhar");
         assert!(matches!(error, PreviewError::ImageDecoding { .. }));
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn oversized_dimensions_are_rejected_before_decode() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        let path = dir.path().join("bomba.png");
+        RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255]))
+            .save(&path)
+            .expect("salva png 1x1");
+        // Patcheia o IHDR para declarar 20000x20000 (400M pixels > teto)
+        // sem dados de imagem correspondentes e corrige o CRC do chunk.
+        let mut bytes = fs::read(&path).expect("lê png");
+        bytes[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        bytes[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        let crc = crc32(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        fs::write(&path, &bytes).expect("reescreve png");
+
+        let content = load_preview(&path, MAX_PREVIEW_BYTES).expect("classifica bomba");
+        assert!(matches!(
+            content,
+            PreviewContent::Unsupported {
+                reason: UnsupportedReason::TooLarge
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_file_is_unsupported() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        let fifo = dir.path().join("pipe.txt");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let content = load_preview(&fifo, MAX_PREVIEW_BYTES).expect("fifo não bloqueia");
+        assert!(matches!(
+            content,
+            PreviewContent::Unsupported {
+                reason: UnsupportedReason::Binary
+            }
+        ));
+    }
+
+    #[test]
+    fn max_bytes_is_clamped_to_ceiling() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        let path = write(&dir, "pequeno.txt", b"abc");
+        let content = load_preview(&path, usize::MAX).expect("clampa e carrega");
+        assert!(matches!(content, PreviewContent::Text { .. }));
     }
 
     #[test]

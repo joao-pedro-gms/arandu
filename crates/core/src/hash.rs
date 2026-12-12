@@ -39,6 +39,18 @@ pub fn md5_file(path: &Path) -> Result<String, CoreError> {
 }
 
 fn hash_file<D: Digest>(path: &Path) -> Result<String, CoreError> {
+    // Rejeita diretórios e arquivos não-regulares (FIFO/socket/device):
+    // abri-los poderia bloquear ou produzir um hash sem sentido.
+    let metadata = std::fs::metadata(path).map_err(|err| CoreError::from_io(path, err))?;
+    if !metadata.is_file() {
+        return Err(CoreError::from_io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "caminho não é um arquivo regular",
+            ),
+        ));
+    }
     let file = File::open(path).map_err(|err| CoreError::from_io(path, err))?;
     let mut reader = BufReader::with_capacity(BUFFER_SIZE, file);
     let mut hasher = D::new();
@@ -93,6 +105,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("cria diretório temporário");
         let error = sha256_file(&dir.path().join("nao-existe")).expect_err("arquivo não existe");
         assert!(matches!(error, CoreError::NotFound { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn directory_is_not_hashed() {
+        let dir = tempfile::tempdir().expect("cria diretório");
+        let error = sha256_file(dir.path()).expect_err("diretório não é arquivo regular");
+        assert!(matches!(error, CoreError::Io { .. }), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_not_hashed() {
+        let dir = tempfile::tempdir().expect("cria diretório");
+        let fifo = dir.path().join("pipe");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return; // mkfifo indisponível no ambiente
+        }
+        let error = sha256_file(&fifo).expect_err("FIFO não é arquivo regular");
+        assert!(matches!(error, CoreError::Io { .. }), "{error:?}");
     }
 
     #[test]

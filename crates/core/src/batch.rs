@@ -16,10 +16,30 @@
 pub fn apply_pattern(pattern: &str, name: &str, ext: &str, index: usize, total: usize) -> String {
     let width = total.max(1).to_string().len().max(2);
     let counter = format!("{index:0width$}");
-    pattern
-        .replace("{name}", name)
-        .replace("{ext}", ext)
-        .replace("{n}", &counter)
+    // Varredura única: valores inseridos nunca são reexaminados, então um
+    // nome/extensão contendo "{n}" etc. permanece literal.
+    let mut out = String::with_capacity(pattern.len() + name.len() + ext.len() + counter.len());
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("{name}") {
+            out.push_str(name);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("{ext}") {
+            out.push_str(ext);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("{n}") {
+            out.push_str(&counter);
+            rest = r;
+        } else {
+            // `rest` é não-vazio aqui (condição do `while`).
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -63,6 +83,16 @@ mod tests {
             apply_pattern("{name}-{desconhecido}", "a", "", 1, 1),
             "a-{desconhecido}"
         );
+    }
+
+    #[test]
+    fn inserted_values_are_never_rescanned() {
+        assert_eq!(apply_pattern("{name}", "{n}", ".txt", 3, 9), "{n}");
+        assert_eq!(apply_pattern("{name}", "{ext}", ".txt", 3, 9), "{ext}");
+        assert_eq!(apply_pattern("{name}", "{name}", ".txt", 3, 9), "{name}");
+        // ext contendo {n} permanece literal
+        assert_eq!(apply_pattern("a{ext}", "a", "{n}", 3, 9), "a{n}");
+        assert_eq!(apply_pattern("{ext}{n}", "a", ".{n}", 3, 9), ".{n}03");
     }
 
     #[test]

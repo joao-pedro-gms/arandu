@@ -13,7 +13,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -190,14 +190,28 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), OpsError> {
     }
 }
 
+/// `true` apenas quando `path` comprovadamente não existe (`NotFound`).
+/// Outros erros (permissão etc.) também ocupam o nome: só liberamos o que
+/// sabemos estar livre.
+fn name_is_free(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 /// Calcula um destino livre em `dir`, acrescentando ` (2)`, ` (3)`, … quando
-/// `name` já existe. Nunca sobrescreve.
+/// `name` já existe.
 ///
 /// A extensão é preservada: `foto.png` → `foto (2).png`.
+///
+/// Ressalva (corrida check-then-use): entre testar e efetivamente criar/
+/// renomear o destino, outro processo pode ocupar o nome escolhido; esta
+/// função não reserva o nome atomicamente.
 pub fn unique_destination(dir: &Path, name: impl AsRef<OsStr>) -> PathBuf {
     let name = name.as_ref();
     let candidate = dir.join(name);
-    if fs::symlink_metadata(&candidate).is_err() {
+    if name_is_free(&candidate) {
         return candidate;
     }
 
@@ -217,7 +231,7 @@ pub fn unique_destination(dir: &Path, name: impl AsRef<OsStr>) -> PathBuf {
             suffixed.push(extension);
         }
         let candidate = dir.join(suffixed);
-        if fs::symlink_metadata(&candidate).is_err() {
+        if name_is_free(&candidate) {
             return candidate;
         }
         counter += 1;
@@ -286,8 +300,20 @@ pub fn move_entry_with_cancel(
     })?;
     let destination = unique_destination(dest_dir, name);
 
+    let src_bytes = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
     match fs::rename(src, &destination) {
-        Ok(()) => Ok(destination),
+        Ok(()) => {
+            // Mesmo volume: emite o progresso terminal correspondente.
+            let bytes = src_bytes;
+            on_progress(Progress {
+                current: src.to_path_buf(),
+                bytes_done: bytes,
+                bytes_total: bytes,
+                files_done: 1,
+                files_total: 1,
+            });
+            Ok(destination)
+        }
         // Volumes distintos: sem `rename` atômico, copia e apaga a origem.
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
             copy_to(src, &destination, on_progress, cancel)?;
@@ -443,13 +469,19 @@ fn copy_to(
     on_progress: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<(), OpsError> {
+    check_cancel(cancel)?;
     let metadata = fs::symlink_metadata(src).map_err(|err| OpsError::from_io(src, err))?;
+
+    if metadata.file_type().is_symlink() {
+        copy_symlink_entry(src, destination, on_progress, cancel, true)?;
+        return Ok(());
+    }
 
     if !metadata.is_dir() {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|err| OpsError::from_io(parent, err))?;
         }
-        fs::copy(src, destination).map_err(|err| OpsError::from_io(src, err))?;
+        copy_file_chunked(src, destination, cancel)?;
         on_progress(Progress {
             current: src.to_path_buf(),
             bytes_done: metadata.len(),
@@ -464,8 +496,10 @@ fn copy_to(
     // cópia, o total é ajustado para cima (progresso nunca passa de 100%).
     let mut dirs = Vec::new();
     let mut files = Vec::new();
+    let mut links = Vec::new();
     let mut bytes_total = 0_u64;
-    walk(src, &mut dirs, &mut files, &mut bytes_total)?;
+    walk(src, &mut dirs, &mut files, &mut links, &mut bytes_total)?;
+    let files_total = (files.len() + links.len()) as u64;
 
     fs::create_dir_all(destination).map_err(|err| OpsError::from_io(destination, err))?;
     for dir in &dirs {
@@ -487,8 +521,8 @@ fn copy_to(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|err| OpsError::from_io(parent, err))?;
         }
-        let copied = fs::copy(file, &target).map_err(|err| OpsError::from_io(file, err))?;
-        bytes_done += copied;
+        let copied = copy_file_chunked(file, &target, cancel)?;
+        bytes_done = bytes_done.saturating_add(copied);
         files_done += 1;
         bytes_total = bytes_total.max(bytes_done);
         on_progress(Progress {
@@ -496,30 +530,135 @@ fn copy_to(
             bytes_done,
             bytes_total,
             files_done,
-            files_total: files.len().max(files_done as usize) as u64,
+            files_total: files_total.max(files_done),
+        });
+    }
+
+    for link in &links {
+        check_cancel(cancel)?;
+        let relative = link.strip_prefix(src).map_err(|_| OpsError::InvalidName {
+            name: link.display().to_string(),
+        })?;
+        let target = destination.join(relative);
+        copy_link(link, &target)?;
+        files_done += 1;
+        on_progress(Progress {
+            current: link.clone(),
+            bytes_done,
+            bytes_total,
+            files_done,
+            files_total: files_total.max(files_done),
         });
     }
 
     Ok(())
 }
 
+/// Copia um link isolado (origem é um symlink): recria o link no destino.
+fn copy_symlink_entry(
+    src: &Path,
+    destination: &Path,
+    on_progress: &dyn Fn(Progress),
+    cancel: &AtomicBool,
+    emit_progress: bool,
+) -> Result<(), OpsError> {
+    check_cancel(cancel)?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|err| OpsError::from_io(parent, err))?;
+    }
+    copy_link(src, destination)?;
+    if emit_progress {
+        on_progress(Progress {
+            current: src.to_path_buf(),
+            bytes_done: 0,
+            bytes_total: 0,
+            files_done: 1,
+            files_total: 1,
+        });
+    }
+    Ok(())
+}
+
+fn copy_link(src: &Path, destination: &Path) -> Result<(), OpsError> {
+    #[cfg(unix)]
+    {
+        let target = fs::read_link(src).map_err(|err| OpsError::from_io(src, err))?;
+        std::os::unix::fs::symlink(&target, destination)
+            .map_err(|err| OpsError::from_io(destination, err))
+    }
+    #[cfg(not(unix))]
+    {
+        // Sem suporte a symlinks: copia o conteúdo seguido pelo link
+        // (comportamento anterior); link quebrado vira erro de I/O.
+        copy_file_chunked(src, destination, &AtomicBool::new(false)).map(|_| ())
+    }
+}
+
+/// Cópia em blocos de 64 KiB consultando `cancel` entre blocos; preserva as
+/// permissões da origem como `fs::copy` fazia. O progresso continua sendo
+/// reportado por arquivo concluído (ver doc do módulo).
+fn copy_file_chunked(src: &Path, destination: &Path, cancel: &AtomicBool) -> Result<u64, OpsError> {
+    let permissions = fs::metadata(src)
+        .map_err(|err| OpsError::from_io(src, err))?
+        .permissions();
+    let mut input = fs::File::open(src).map_err(|err| OpsError::from_io(src, err))?;
+    let mut output =
+        fs::File::create(destination).map_err(|err| OpsError::from_io(destination, err))?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        check_cancel(cancel)?;
+        let read = input
+            .read(&mut buffer)
+            .map_err(|err| OpsError::from_io(src, err))?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|err| OpsError::from_io(destination, err))?;
+        copied = copied.saturating_add(read as u64);
+    }
+    drop(output);
+    fs::set_permissions(destination, permissions)
+        .map_err(|err| OpsError::from_io(destination, err))?;
+    Ok(copied)
+}
+
 fn walk(
     root: &Path,
     dirs: &mut Vec<PathBuf>,
     files: &mut Vec<PathBuf>,
+    links: &mut Vec<PathBuf>,
     bytes_total: &mut u64,
 ) -> Result<(), OpsError> {
-    let metadata = fs::symlink_metadata(root).map_err(|err| OpsError::from_io(root, err))?;
-    if metadata.is_dir() {
-        dirs.push(root.to_path_buf());
-        let read_dir = fs::read_dir(root).map_err(|err| OpsError::from_io(root, err))?;
-        for entry in read_dir {
-            let entry = entry.map_err(|err| OpsError::from_io(root, err))?;
-            walk(&entry.path(), dirs, files, bytes_total)?;
+    // Iterativo com pilha explícita: sem recursão (árvores profundas não
+    // estouram a pilha). A ordem não é a da recursão anterior; só afeta a
+    // ordem dos eventos de progresso.
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|err| OpsError::from_io(&current, err))?;
+        if metadata.file_type().is_symlink() {
+            // Links (inclusive para diretório ou quebrados) contam 0 bytes.
+            links.push(current);
+        } else if metadata.is_dir() {
+            dirs.push(current.clone());
+            let read_dir =
+                fs::read_dir(&current).map_err(|err| OpsError::from_io(&current, err))?;
+            let mut children = Vec::new();
+            for entry in read_dir {
+                let entry = entry.map_err(|err| OpsError::from_io(&current, err))?;
+                children.push(entry.path());
+            }
+            children.sort();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        } else {
+            *bytes_total = bytes_total.saturating_add(metadata.len());
+            files.push(current);
         }
-    } else {
-        *bytes_total += metadata.len();
-        files.push(root.to_path_buf());
     }
     Ok(())
 }
@@ -710,6 +849,82 @@ mod tests {
             destination: std::path::PathBuf::from("/tmp/x"),
         };
         assert!(undo(&completed).is_none());
+    }
+
+    #[test]
+    fn move_same_volume_emits_terminal_progress() {
+        let dir = tree();
+        let progress = Mutex::new(Vec::new());
+        move_entry(
+            dir.path().join("origem/a.txt"),
+            dir.path().join("destino"),
+            &|update: Progress| progress.lock().expect("lock").push(update),
+        )
+        .expect("move");
+        let progress = progress.into_inner().expect("lock");
+        let last = progress.last().expect("progresso terminal");
+        assert_eq!((last.files_done, last.files_total), (1, 1));
+        assert_eq!((last.bytes_done, last.bytes_total), (3, 3));
+    }
+
+    #[test]
+    fn cancel_before_start_aborts_copy_without_creating_dest() {
+        let dir = tree();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let src = dir.path().join("origem/a.txt");
+        let dest = dir.path().join("destino");
+        let err = super::copy_recursive_with_cancel(&src, &dest, &|_| {}, &cancel)
+            .expect_err("cancelado antes de começar");
+        assert!(matches!(err, super::OpsError::Cancelled));
+        assert!(!dir.path().join("destino/a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_recreates_symlinks_including_dangling_and_to_dir() {
+        let dir = tree();
+        let origem = dir.path().join("origem");
+        std::os::unix::fs::symlink("a.txt", origem.join("link-arquivo")).expect("link arquivo");
+        std::os::unix::fs::symlink("sub", origem.join("link-dir")).expect("link dir");
+        std::os::unix::fs::symlink("nao-existe", origem.join("link-quebrado"))
+            .expect("link quebrado");
+
+        let copied = copy_recursive(&origem, dir.path().join("destino"), &|_| {}).expect("copia");
+        for name in ["link-arquivo", "link-dir", "link-quebrado"] {
+            let dest = copied.join(name);
+            let md = fs::symlink_metadata(&dest).expect("destino existe");
+            assert!(md.file_type().is_symlink(), "{name} deve ser symlink");
+        }
+        assert_eq!(
+            fs::read_link(copied.join("link-arquivo")).expect("lê link"),
+            std::path::PathBuf::from("a.txt")
+        );
+        assert_eq!(
+            fs::read(copied.join("link-arquivo")).expect("segue link"),
+            b"aaa"
+        );
+        // link para diretório é recriado como link (lê através para o sub real)
+        assert_eq!(
+            fs::read(copied.join("link-dir/b.txt")).expect("segue link-dir"),
+            b"bbbbb"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_single_symlink_recreates_link() {
+        let dir = tree();
+        let link = dir.path().join("origem/link-solto");
+        std::os::unix::fs::symlink(dir.path().join("origem/a.txt"), &link).expect("cria link");
+        let copied =
+            copy_recursive(&link, dir.path().join("destino"), &|_| {}).expect("copia link");
+        assert!(
+            fs::symlink_metadata(&copied)
+                .expect("existe")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&copied).expect("lê através"), b"aaa");
     }
 
     // `EXDEV` real exige dois filesystems: não é simulável de forma portátil

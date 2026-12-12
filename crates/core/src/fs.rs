@@ -1,5 +1,6 @@
 //! Operações de filesystem puras e reutilizáveis.
 
+use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,9 +102,9 @@ pub fn list_dir(path: impl AsRef<Path>) -> Result<Vec<Entry>, CoreError> {
         let Ok(metadata) = fs::symlink_metadata(&item_path) else {
             continue;
         };
-        let Some(name) = item.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
+        // Nomes não-UTF-8 continuam visíveis (com U+FFFD); o `path`
+        // permanece exato para abrir o item.
+        let name = item.file_name().to_string_lossy().into_owned();
 
         entries.push(Entry {
             name,
@@ -114,11 +115,12 @@ pub fn list_dir(path: impl AsRef<Path>) -> Result<Vec<Entry>, CoreError> {
         });
     }
 
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
+    entries.sort_by_cached_key(|entry| {
+        (
+            Reverse(entry.is_dir),
+            entry.name.to_lowercase(),
+            entry.name.clone(),
+        )
     });
 
     Ok(entries)
@@ -137,9 +139,10 @@ pub fn list_dir(path: impl AsRef<Path>) -> Result<Vec<Entry>, CoreError> {
 /// assert_eq!(format_size(0), "0 B");
 /// assert_eq!(format_size(1024), "1.0 KiB");
 /// assert_eq!(format_size(1536), "1.5 KiB");
+/// assert_eq!(format_size(1024 * 1024 - 1), "1.0 MiB");
 /// ```
 pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
 
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -150,6 +153,22 @@ pub fn format_size(bytes: u64) -> String {
     while value >= 1024.0 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
+    }
+
+    // Promove a unidade quando o arredondamento atingir 1024
+    // (ex.: 1023.999 KiB formataria "1024 KiB"; aqui vira "1.0 MiB").
+    loop {
+        let rounded = if value >= 10.0 {
+            value.round()
+        } else {
+            (value * 10.0).round() / 10.0
+        };
+        if rounded >= 1024.0 && unit < UNITS.len() - 1 {
+            value /= 1024.0;
+            unit += 1;
+        } else {
+            break;
+        }
     }
 
     if value >= 10.0 {
@@ -228,5 +247,38 @@ mod tests {
         assert_eq!(format_size(1024), "1.0 KiB");
         assert_eq!(format_size(1536), "1.5 KiB");
         assert_eq!(format_size(10 * 1024 * 1024), "10 MiB");
+    }
+
+    #[test]
+    fn format_size_promotes_when_rounding_reaches_1024() {
+        // 1 MiB - 1 arredonda para 1024 KiB; deve promover para MiB.
+        assert_eq!(format_size(1024 * 1024 - 1), "1.0 MiB");
+        assert_eq!(format_size(1023 * 1024), "1023 KiB");
+    }
+
+    #[test]
+    fn format_size_covers_pib_and_eib() {
+        assert_eq!(format_size(1024u64.pow(5)), "1.0 PiB");
+        assert_eq!(format_size(1024u64.pow(6)), "1.0 EiB");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lists_non_utf8_names_with_exact_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().expect("cria diretório");
+        let raw = std::ffi::OsString::from_vec(b"inv\xfflido.txt".to_vec());
+        let path = dir.path().join(&raw);
+        fs::write(&path, b"x").expect("cria arquivo nome inválido");
+        let entries = list_dir(dir.path()).expect("lista");
+        let entry = entries
+            .iter()
+            .find(|e| e.path == path)
+            .expect("entrada não-UTF-8 visível com path exato");
+        assert!(
+            entry.name.contains(char::REPLACEMENT_CHARACTER),
+            "nome lossy: {}",
+            entry.name
+        );
     }
 }

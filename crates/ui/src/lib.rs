@@ -24,6 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arandu_config::{
     Action, Config, KeyBinding, Keymap, Modifiers as KeyModifiers, TagsStore, Theme, extension_key,
 };
+// Usado apenas no ramo não-teste de `new_at` (fallback com quarentena).
+#[cfg(not(test))]
+use arandu_config::quarantine_broken_file;
 use arandu_core::archive::{self, ArchiveFormat};
 use arandu_core::batch::apply_pattern;
 use arandu_core::fs::{CoreError, Entry, format_size, list_dir};
@@ -37,7 +40,7 @@ use arandu_git::{
     BlameLine, BranchInfo, CommitInfo, DEFAULT_BLAME_LINES, DEFAULT_LOG_LIMIT, FileStatus,
     GitError, GitStatus, Repo, StashInfo, render_graph,
 };
-use arandu_index::{IndexEntry, IndexStore, Indexer};
+use arandu_index::{IndexEntry, IndexStore, Indexer, ScanOutcome};
 use arandu_plugin::{PluginContext, PluginManager, default_plugin_dir};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Key, Label, Layout, Modifiers, Rect, RichText,
@@ -924,8 +927,8 @@ enum GitStatusRow {
 enum IndexScanEvent {
     /// Total de entradas já percorridas.
     Progress(usize),
-    /// Scan concluído com o índice completo.
-    Done(Vec<IndexEntry>),
+    /// Scan concluído (completo, truncado, cancelado ou com erro de raiz).
+    Done(ScanOutcome),
 }
 
 /// Estado do scan do índice global.
@@ -957,6 +960,8 @@ struct QuickOpenState {
     status: IndexScanStatus,
     /// Entradas já percorridas no scan atual.
     scanned: usize,
+    /// O último scan parou no teto de entradas (índice parcial).
+    truncated: bool,
     /// Fim do último scan bem-sucedido (para o refresh automático).
     last_scan: Option<Instant>,
     /// Pede foco no campo de busca no próximo frame.
@@ -977,6 +982,7 @@ impl Default for QuickOpenState {
             cancel: Arc::new(AtomicBool::new(false)),
             status: IndexScanStatus::Idle,
             scanned: 0,
+            truncated: false,
             last_scan: None,
             needs_focus: false,
         }
@@ -1066,21 +1072,67 @@ impl AranduApp {
 
     /// Cria a aplicação com um diretório inicial explícito (útil em testes).
     pub fn new_at(config: Config, dir: impl Into<PathBuf>) -> Self {
+        #[cfg(not(test))]
+        let mut quarantined: Vec<PathBuf> = Vec::new();
         #[cfg(test)]
         let keymap = Keymap::default();
         #[cfg(not(test))]
         let keymap = Keymap::load().unwrap_or_else(|error| {
-            eprintln!("arandu: keymap inválido, usando o preset padrão: {error}");
+            let quarantined_path = Keymap::default_path()
+                .ok()
+                .and_then(|path| quarantine_broken_file(&path));
+            match &quarantined_path {
+                Some(path) => {
+                    eprintln!(
+                        "arandu: keymap inválido, usando o preset padrão: {error}; arquivo preservado em {}",
+                        path.display()
+                    );
+                    quarantined.push(path.clone());
+                }
+                None => {
+                    eprintln!("arandu: keymap inválido, usando o preset padrão: {error}");
+                }
+            }
             Keymap::default()
         });
         #[cfg(test)]
         let tags = TagsStore::default();
         #[cfg(not(test))]
         let tags = TagsStore::load().unwrap_or_else(|error| {
-            eprintln!("arandu: tags inválidas, começando vazio: {error}");
+            let quarantined_path = TagsStore::default_path()
+                .ok()
+                .and_then(|path| quarantine_broken_file(&path));
+            match &quarantined_path {
+                Some(path) => {
+                    eprintln!(
+                        "arandu: tags inválidas, começando vazio: {error}; arquivo preservado em {}",
+                        path.display()
+                    );
+                    quarantined.push(path.clone());
+                }
+                None => {
+                    eprintln!("arandu: tags inválidas, começando vazio: {error}");
+                }
+            }
             TagsStore::default()
         });
 
+        #[cfg(not(test))]
+        {
+            let mut app = Self::with_state(config, dir, keymap, tags);
+            if !quarantined.is_empty() {
+                let paths = quarantined
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                app.ops.notice = Some(Notice::error(
+                    rust_i18n::t!("config_recovered", path = paths).to_string(),
+                ));
+            }
+            app
+        }
+        #[cfg(test)]
         Self::with_state(config, dir, keymap, tags)
     }
 
@@ -2960,14 +3012,15 @@ impl AranduApp {
         self.quick_open.receiver = Some(receiver);
         self.quick_open.status = IndexScanStatus::Scanning;
         self.quick_open.scanned = 0;
+        self.quick_open.truncated = false;
 
         std::thread::spawn(move || {
             let progress_sender = sender.clone();
-            let entries = Indexer::new().scan_with_progress(&root, &cancel, |count| {
+            let outcome = Indexer::new().scan_outcome(&root, &cancel, |count| {
                 let _ = progress_sender.send(IndexScanEvent::Progress(count));
             });
             // Canal descartado = app encerrado; a thread termina sozinha.
-            let _ = sender.send(IndexScanEvent::Done(entries));
+            let _ = sender.send(IndexScanEvent::Done(outcome));
         });
     }
 
@@ -2980,7 +3033,7 @@ impl AranduApp {
             while let Ok(event) = receiver.try_recv() {
                 match event {
                     IndexScanEvent::Progress(count) => progress = Some(count),
-                    IndexScanEvent::Done(entries) => finished = Some(entries),
+                    IndexScanEvent::Done(outcome) => finished = Some(outcome),
                 }
             }
         }
@@ -2989,8 +3042,12 @@ impl AranduApp {
             self.quick_open.scanned = count;
         }
 
-        if let Some(entries) = finished {
-            self.quick_open.store.update(entries);
+        if let Some(outcome) = finished {
+            // Erro de raiz não apaga um índice anterior já utilizável.
+            if outcome.root_error.is_none() {
+                self.quick_open.truncated = outcome.truncated;
+                self.quick_open.store.update(outcome.entries);
+            }
             self.quick_open.status = IndexScanStatus::Ready;
             self.quick_open.scanned = self.quick_open.store.len();
             self.quick_open.receiver = None;
@@ -3120,6 +3177,8 @@ impl AranduApp {
             ui.add_space(4.0);
             let footer = if scanning {
                 rust_i18n::t!("quick_open_indexing", count => scanned).into_owned()
+            } else if quick.truncated {
+                rust_i18n::t!("quick_open_truncated", count => quick.store.len()).into_owned()
             } else {
                 rust_i18n::t!("quick_open_footer", count => quick.store.len()).into_owned()
             };

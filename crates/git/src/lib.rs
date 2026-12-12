@@ -982,10 +982,25 @@ impl Repo {
     }
 
     fn rela_path(&self, path: &Path) -> Result<BString, GitError> {
-        let relative = path
-            .strip_prefix(&self.root)
-            .map_err(|_| GitError::PathOutsideRepository(path.to_path_buf()))?;
-        let normalized = self.normalize_relative(relative, path)?;
+        let relative = match path.strip_prefix(&self.root) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => {
+                // O candidato pode estar não-canônico em relação à raiz
+                // canonicalizada (ex.: `/var` → `/private/var` no macOS,
+                // prefixo `\\?\` ou nomes 8.3 no Windows): resolve o
+                // ancestral existente mais próximo e tenta o strip de novo
+                // contra a raiz canônica.
+                let canonical_root =
+                    std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+                let resolved = resolve_existing_ancestor(path)
+                    .ok_or_else(|| GitError::PathOutsideRepository(path.to_path_buf()))?;
+                resolved
+                    .strip_prefix(&canonical_root)
+                    .map_err(|_| GitError::PathOutsideRepository(path.to_path_buf()))?
+                    .to_path_buf()
+            }
+        };
+        let normalized = self.normalize_relative(&relative, path)?;
         self.ensure_parent_under_root(&self.root.join(&normalized))
             .map_err(|_| GitError::PathOutsideRepository(path.to_path_buf()))?;
         let normalized = normalized.to_string_lossy().replace('\\', "/");
@@ -1386,6 +1401,20 @@ fn resolve_stash_index(stashes: &[StashInfo], id: &str) -> Result<usize, GitErro
 fn sort_dedup(entries: &mut Vec<FileEntry>) {
     entries.sort_by(|a, b| a.path.cmp(&b.path).then(a.status.cmp(&b.status)));
     entries.dedup();
+}
+
+/// Resolve `path` canonicalizando o ancestral existente mais próximo
+/// (seguindo symlinks/`..`) e reagrupando o sufixo inexistente.
+/// `None` quando nenhum ancestral pode ser canonicalizado.
+fn resolve_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut ancestor: &Path = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(ancestor) {
+            let suffix = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return Some(resolved.join(suffix));
+        }
+        ancestor = ancestor.parent()?;
+    }
 }
 
 /// Id curto de 8 caracteres hexadecimais.
@@ -2031,6 +2060,30 @@ mod tests {
             repo.stage(std::slice::from_ref(&target)),
             Err(GitError::PathOutsideRepository(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_e_blame_aceitam_caminho_via_symlink_para_a_raiz() {
+        // Regressão macOS/Windows: o painel entrega paths não-canônicos
+        // (via symlink `/var` → `/private/var`, prefixo `\\?\` etc.) enquanto
+        // `root` é canonicalizado no discover. O strip precisa resolver o
+        // ancestral existente em vez de falhar como PathOutsideRepository.
+        let fixture = TestRepo::new();
+        std::fs::write(fixture.path.join("novo.txt"), "conteúdo").unwrap();
+        let link_dir = tempfile::tempdir().unwrap();
+        let repo_link = link_dir.path().join("repo-link");
+        std::os::unix::fs::symlink(&fixture.path, &repo_link).unwrap();
+        let repo = Repo::discover(&repo_link).unwrap();
+        let via_link = repo_link.join("novo.txt");
+        repo.stage(std::slice::from_ref(&via_link))
+            .expect("stage via symlink para a raiz deve funcionar");
+        repo.commit("via symlink").expect("commit");
+        let lines = repo
+            .blame_file(&via_link, 10)
+            .expect("blame via symlink para a raiz deve funcionar");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].content, "conteúdo");
     }
 
     #[test]

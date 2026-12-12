@@ -36,6 +36,7 @@ Auditoria completa de código (review pesado em todo o workspace) — correçõe
 - `cargo deny` endurecido (`yanked`/`wildcards` como erro) e lockfile atualizado (fecha advisories de `url`/`serde_json`, remove yanked)
 - Lints de workspace: `expect_used`/`unwrap_used`/`panic` em warn (zero ocorrências em produção, fora o shim documentado da fila)
 - Dependabot (actions + cargo) e job de paridade de locales en × pt-BR
+- **Segunda rodada da auditoria** (residuais das issues #28/#31/#35/#36/#37): quarentena de config inválido com notice na inicialização; extração sem sobrescrita, com limpeza de parciais e defesa contra symlink no destino; índice sobre snapshot `Arc` com `ScanOutcome` (truncado/cancelado/erro de raiz) refletido no quick-open; seleção por caminho (sobrevive a reloads, sem fallback silencioso ao item focado); batch rename que nunca sobrescreve; mutações Git e listagem de diretórios fora da UI thread; extração de `util.rs` e `theme.rs` do monolito da UI
 
 ## [0.1.0] - 2026-11-11
 

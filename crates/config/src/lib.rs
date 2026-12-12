@@ -19,8 +19,41 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Configuração raiz da aplicação.
+fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let tmp = parent.join(format!(
+        ".{}.tmp-{stamp}-{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "arandu".to_owned()),
+        std::process::id()
+    ));
+    let result = (|| {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Locale ativo (ex.: `en`, `pt-BR`).
     pub locale: String,
@@ -64,6 +97,7 @@ pub fn extension_key(path: &Path) -> Option<String> {
 /// Campos opcionais herdam do preset embutido correspondente (`dark` decide se
 /// a base é [`Theme::builtin_dark`] ou [`Theme::builtin_light`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Theme {
     /// Nome do tema (usado para referência e para achar `themes/<name>.toml`).
     #[serde(default = "default_theme_name")]
@@ -264,6 +298,7 @@ pub struct ThemeLoad {
 
 /// Representação de arquivo de tema: `name` obrigatório, `dark` padrão `true`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ThemeFile {
     name: Option<String>,
     #[serde(default = "default_dark")]
@@ -332,15 +367,31 @@ impl Config {
         Self::from_toml(&contents)
     }
 
+    /// Valida a configuração (atualmente as cores do tema).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.theme.validate()
+    }
+
     /// Serializa a configuração como TOML.
     pub fn to_toml(&self) -> Result<String, ConfigError> {
+        self.validate()?;
         Ok(toml::to_string_pretty(self)?)
     }
 
     /// Desserializa uma configuração a partir de TOML.
     pub fn from_toml(contents: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(contents)?;
+        let mut config: Self = toml::from_str(contents)?;
         config.theme.validate()?;
+        // Normaliza chaves de `open_with`: minúsculas e sem ponto inicial,
+        // alinhando com `extension_key`.
+        config.open_with = config
+            .open_with
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let key = key.trim_start_matches('.').to_ascii_lowercase();
+                (!key.is_empty()).then_some((key, value))
+            })
+            .collect();
         Ok(config)
     }
 
@@ -378,13 +429,10 @@ impl Config {
     }
 
     /// Grava a configuração em um caminho específico, criando os diretórios.
+    /// Escrita atômica: arquivo temporário no mesmo diretório + rename.
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.to_toml()?)?;
-        Ok(())
+        self.validate()?;
+        atomic_write(path.as_ref(), self.to_toml()?.as_bytes())
     }
 }
 
@@ -538,6 +586,31 @@ mod tests {
             matches!(error, super::ConfigError::MissingThemeName { .. }),
             "erro inesperado: {error:?}"
         );
+    }
+
+    #[test]
+    fn open_with_keys_are_normalized_on_load() {
+        let decoded = Config::from_toml("[open_with]\n\".MP4\" = \"vlc {path}\"\n")
+            .expect("desserializa config");
+        assert_eq!(
+            decoded.open_with_for(Path::new("/tmp/video.mp4")),
+            Some("vlc {path}")
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_field_is_an_error() {
+        assert!(Config::from_toml("inexistente = 1\n").is_err());
+    }
+
+    #[test]
+    fn save_to_rejects_invalid_theme_without_writing() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let mut config = Config::default();
+        config.theme.accent = "roxo".to_owned();
+        let path = dir.path().join("config.toml");
+        assert!(config.save_to(&path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

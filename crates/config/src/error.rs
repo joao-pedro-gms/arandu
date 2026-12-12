@@ -43,6 +43,22 @@ pub enum ConfigError {
     #[error("entrada insegura no pacote de configuração: {entry}")]
     UnsafeArchiveEntry { entry: String },
 
+    /// Entrada do pacote que excede o orçamento (contagem/tamanho total).
+    #[error("pacote de configuração excede o limite: {entry}")]
+    ArchiveTooLarge { entry: String },
+
+    /// Mesmo binding efetivo atribuído a duas ações no keymap.
+    #[error("binding duplicado no keymap: {key:?} em `{first}` e `{second}`")]
+    DuplicateKeyBinding {
+        key: String,
+        first: String,
+        second: String,
+    },
+
+    /// Override de ação com lista vazia de bindings.
+    #[error("override vazio no keymap para a ação `{0}`")]
+    EmptyKeymapOverride(String),
+
     /// Tag vazia, com vírgula/quebra de linha ou longa demais.
     #[error(
         "tag inválida: {tag:?} (não pode ser vazia, conter vírgula ou quebra de linha, nem passar de 32 caracteres)"

@@ -10,9 +10,9 @@
 //! cycle_theme = [{ key = "T", mods = { ctrl = true } }]
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -120,7 +120,7 @@ impl Action {
 
 /// Modificadores de uma combinação de teclas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub alt: bool,
@@ -144,15 +144,29 @@ impl Modifiers {
     };
 
     fn matches(self, other: Self, key_is_letter: bool) -> bool {
+        // Shift só é ignorado para letra pura (sem ctrl/alt/logo): nesses
+        // casos o SO reporta Shift+letra e um binding `Ctrl+G` casual
+        // casaria indevidamente com `Ctrl+Shift+G`.
+        let ignore_shift = key_is_letter && !self.ctrl && !self.alt && !self.logo;
         self.ctrl == other.ctrl
             && self.alt == other.alt
             && self.logo == other.logo
-            && (key_is_letter || self.shift == other.shift)
+            && (ignore_shift || self.shift == other.shift)
+    }
+
+    /// Shift efetivo para normalização (ver `matches`).
+    fn effective_shift(self, key_is_letter: bool) -> bool {
+        if key_is_letter && !self.ctrl && !self.alt && !self.logo {
+            false
+        } else {
+            self.shift
+        }
     }
 }
 
 /// Uma tecla (nome no vocabulário do egui, ex.: `F3`, `ArrowUp`, `J`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyBinding {
     #[serde(default)]
     pub mods: Modifiers,
@@ -232,7 +246,7 @@ fn display_key(key: &str) -> &str {
 
 /// Keymap com preset e sobrescritas do usuário.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Keymap {
     /// Preset base (`default` ou `vim`).
     pub preset: String,
@@ -275,7 +289,26 @@ impl Keymap {
 
     /// Serializa o keymap como TOML.
     pub fn to_toml(&self) -> Result<String, ConfigError> {
+        self.validate()?;
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Caminho padrão do arquivo de keymap.
+    pub fn default_path() -> Result<PathBuf, ConfigError> {
+        Ok(crate::Config::config_dir()?.join("keymap.toml"))
+    }
+
+    /// Grava no caminho padrão, criando os diretórios (atômico).
+    pub fn save(&self) -> Result<PathBuf, ConfigError> {
+        let path = Self::default_path()?;
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    /// Grava em um caminho específico, criando os diretórios (atômico).
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        self.validate()?;
+        crate::atomic_write(path.as_ref(), self.to_toml()?.as_bytes())
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -284,11 +317,42 @@ impl Keymap {
         }
         for (action_name, bindings) in &self.overrides {
             Action::from_name(action_name)?;
+            if bindings.is_empty() {
+                return Err(ConfigError::EmptyKeymapOverride(action_name.clone()));
+            }
             for binding in bindings {
                 if !is_valid_key(&binding.key) {
                     return Err(ConfigError::InvalidKey {
                         action: action_name.clone(),
                         key: binding.key.clone(),
+                    });
+                }
+            }
+        }
+        // Duplicatas no mapa EFETIVO (override ou preset): normaliza como o
+        // matching (letra sem ctrl/alt/logo ignora shift e caixa).
+        let mut seen: HashMap<(String, bool, bool, bool, bool), String> = HashMap::new();
+        for action in Action::ALL {
+            for binding in self.effective(action) {
+                let is_letter = binding.key_is_letter();
+                let normalized_key = if is_letter {
+                    binding.key.to_ascii_lowercase()
+                } else {
+                    binding.key.clone()
+                };
+                let mods = binding.mods;
+                let key = (
+                    normalized_key,
+                    mods.ctrl,
+                    mods.alt,
+                    mods.logo,
+                    mods.effective_shift(is_letter),
+                );
+                if let Some(first) = seen.insert(key.clone(), action.as_str().to_owned()) {
+                    return Err(ConfigError::DuplicateKeyBinding {
+                        key: binding.to_string(),
+                        first,
+                        second: action.as_str().to_owned(),
                     });
                 }
             }
@@ -317,7 +381,9 @@ impl Keymap {
 /// Nomes de teclas aceitos (vocabulário do egui, sem prefixos).
 pub fn is_valid_key(key: &str) -> bool {
     if key.len() == 1 {
-        let ch = key.chars().next().expect("uma letra");
+        let Some(ch) = key.chars().next() else {
+            return false;
+        };
         return ch.is_ascii_alphanumeric();
     }
     const NAMED: [&str; 27] = [
@@ -463,7 +529,7 @@ mod tests {
         };
         keymap.overrides.insert(
             "toggle_preview".to_owned(),
-            vec![KeyBinding::with_mods(Modifiers::CTRL, "P")],
+            vec![KeyBinding::with_mods(Modifiers::CTRL, "B")],
         );
 
         let encoded = keymap.to_toml().expect("serializa keymap");
@@ -719,6 +785,57 @@ mod tests {
                     "F11"
                 )]
             );
+        }
+    }
+
+    #[test]
+    fn ctrl_letter_binding_distinguishes_shift() {
+        let ctrl_g = KeyBinding::with_mods(Modifiers::CTRL, "G");
+        let ctrl_shift_g = KeyBinding::with_mods(
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::NONE
+            },
+            "G",
+        );
+        assert!(ctrl_g.matches(&KeyBinding::with_mods(Modifiers::CTRL, "G")));
+        assert!(!ctrl_g.matches(&ctrl_shift_g));
+        assert!(!ctrl_shift_g.matches(&ctrl_g));
+        assert!(ctrl_shift_g.matches(&ctrl_shift_g));
+    }
+
+    #[test]
+    fn duplicate_effective_binding_is_an_error() {
+        // Ctrl+P já é ToggleQuickOpen no preset vim.
+        let error = Keymap::from_toml(
+            "preset = \"vim\"\n[overrides]\ntoggle_preview = [{ key = \"P\", mods = { ctrl = true } }]\n",
+        )
+        .expect_err("duplicata efetiva deve falhar");
+        assert!(
+            matches!(error, super::ConfigError::DuplicateKeyBinding { .. }),
+            "erro inesperado: {error:?}"
+        );
+    }
+
+    #[test]
+    fn empty_override_is_an_error() {
+        let error = Keymap::from_toml("preset = \"default\"\n[overrides]\ncopy = []\n")
+            .expect_err("override vazio deve falhar");
+        assert!(
+            matches!(error, super::ConfigError::EmptyKeymapOverride(_)),
+            "erro inesperado: {error:?}"
+        );
+    }
+
+    #[test]
+    fn presets_have_no_duplicate_effective_bindings() {
+        for preset in ["default", "vim"] {
+            let keymap = Keymap {
+                preset: preset.to_owned(),
+                ..Keymap::default()
+            };
+            keymap.validate().expect("preset sem duplicatas");
         }
     }
 

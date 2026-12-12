@@ -22,6 +22,7 @@ const MAX_TAG_LEN: usize = 32;
 /// de cada arquivo são mantidas ordenadas e sem duplicatas exatas; o caso é
 /// preservado.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TagsStore {
     /// Mapa caminho → tags ordenadas.
     #[serde(default)]
@@ -47,7 +48,17 @@ impl TagsStore {
             return Ok(Self::default());
         }
         let contents = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&contents)?)
+        let mut store: Self = toml::from_str(&contents)?;
+        // Descarta entradas inválidas silenciosamente (tag inválida ou
+        // chave não absoluta) em vez de envenenar o store carregado.
+        store.tags.retain(|key, tags| {
+            if !Path::new(key).is_absolute() {
+                return false;
+            }
+            tags.retain(|tag| validate_tag(tag).is_ok());
+            !tags.is_empty()
+        });
+        Ok(store)
     }
 
     /// Grava no caminho padrão, criando os diretórios necessários.
@@ -58,13 +69,14 @@ impl TagsStore {
     }
 
     /// Grava em um caminho específico, criando os diretórios necessários.
+    /// Escrita atômica (temporário no mesmo diretório + rename).
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        for tags in self.tags.values() {
+            for tag in tags {
+                validate_tag(tag)?;
+            }
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
-        Ok(())
+        crate::atomic_write(path.as_ref(), toml::to_string_pretty(self)?.as_bytes())
     }
 
     /// Tags de um caminho, em ordem.
@@ -282,6 +294,20 @@ mod tests {
         let loaded = TagsStore::load_from(dir.path().join("nao-existe.toml"))
             .expect("arquivo inexistente não é erro");
         assert!(loaded.all_tags().is_empty());
+    }
+
+    #[test]
+    fn load_drops_invalid_tags_and_relative_keys() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("tags.toml");
+        std::fs::write(
+            &path,
+            "[tags]\n\"relativo.txt\" = [\"ok\"]\n\"/absoluto.txt\" = [\"valida\", \"\", \"a,b\"]\n",
+        )
+        .expect("escreve tags");
+        let loaded = TagsStore::load_from(&path).expect("carrega tags");
+        assert_eq!(loaded.tags_of("/absoluto.txt"), vec!["valida".to_owned()]);
+        assert!(loaded.tags_of("relativo.txt").is_empty());
     }
 
     #[test]

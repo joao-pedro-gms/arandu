@@ -20,7 +20,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use tar::{Archive, Builder, EntryType};
 
-use crate::ConfigError;
+use crate::{Config, ConfigError, Keymap, TagsStore, Theme};
 
 /// Itens do diretório de configuração incluídos no pacote.
 const SYNC_ITEMS: &[&str] = &[
@@ -31,6 +31,102 @@ const SYNC_ITEMS: &[&str] = &[
     "plugins",
 ];
 
+/// Orçamentos de importação (proteção contra tar-bomb).
+const MAX_ENTRIES: usize = 10_000;
+const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// `true` se `path` (resolvido contra ancestre existente) está dentro de `base`.
+fn resolved_within(base: &Path, target: &Path) -> bool {
+    fn resolve(path: &Path) -> PathBuf {
+        let mut ancestor = path;
+        let mut suffix = PathBuf::new();
+        loop {
+            if let Ok(canonical) = fs::canonicalize(ancestor) {
+                let mut resolved = canonical;
+                for component in suffix.components().rev() {
+                    resolved.push(component.as_os_str());
+                }
+                return resolved;
+            }
+            match (ancestor.parent(), ancestor.file_name()) {
+                (Some(parent), Some(name)) => {
+                    suffix.push(name);
+                    ancestor = parent;
+                }
+                _ => return path.to_path_buf(),
+            }
+        }
+    }
+    resolve(target).starts_with(resolve(base))
+}
+
+/// Falha se qualquer item dentro de `path` (sem seguir links) for symlink.
+fn reject_symlinks(path: &Path) -> Result<(), ConfigError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(ConfigError::UnsafeArchiveEntry {
+            entry: path.display().to_string(),
+        });
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            reject_symlinks(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Valida os arquivos extraídos antes do swap.
+fn validate_staging(staging: &Path) -> Result<(), ConfigError> {
+    let config = staging.join("config.toml");
+    if config.is_file() {
+        Config::from_toml(&fs::read_to_string(&config)?)?;
+    }
+    let keymap = staging.join("keymap.toml");
+    if keymap.is_file() {
+        Keymap::from_toml(&fs::read_to_string(&keymap)?)?;
+    }
+    let tags = staging.join("tags.toml");
+    if tags.is_file() {
+        TagsStore::load_from(&tags)?;
+    }
+    let loaded = Theme::load_dir(staging);
+    if let Some(error) = loaded.errors.into_iter().next() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Normaliza modos no Unix: arquivos 0o644, diretórios 0o755 (sem bits
+/// executáveis vindos do pacote), de forma recursiva.
+fn normalize_modes(root: &Path) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fn walk(path: &Path) -> Result<(), ConfigError> {
+            let metadata = fs::symlink_metadata(path)?;
+            let (mode, is_dir) = if metadata.is_dir() {
+                (0o755, true)
+            } else {
+                (0o644, false)
+            };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            if is_dir {
+                for entry in fs::read_dir(path)? {
+                    walk(&entry?.path())?;
+                }
+            }
+            Ok(())
+        }
+        walk(root)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
+    Ok(())
+}
+
 /// Empacota `config_dir` em `dest` (um `tar.gz`).
 ///
 /// Arquivos ou diretórios ausentes em `SYNC_ITEMS` são omitidos sem erro. O
@@ -40,6 +136,19 @@ pub fn export_config(config_dir: &Path, dest: &Path) -> Result<(), ConfigError> 
         return Err(ConfigError::MissingConfigDir {
             path: config_dir.display().to_string(),
         });
+    }
+    if resolved_within(config_dir, dest) {
+        return Err(ConfigError::UnsafeArchiveEntry {
+            entry: dest.display().to_string(),
+        });
+    }
+    for item in SYNC_ITEMS {
+        let source = config_dir.join(item);
+        match fs::symlink_metadata(&source) {
+            Ok(_) => reject_symlinks(&source)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
@@ -100,13 +209,40 @@ pub fn import_config(src: &Path, config_dir: &Path) -> Result<Option<PathBuf>, C
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "arandu".to_owned());
-    let staging = parent.join(format!(".{name}.import-{stamp}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+    // Cria o staging SEM remover nada preexistente: tenta sufixos até
+    // `create_dir` aceitar um caminho novo (nunca criado por nós = nunca
+    // removido por nós).
+    let mut staging = parent.join(format!(".{name}.import-{stamp}"));
+    for attempt in 0u32..100 {
+        if attempt > 0 {
+            let mixed = stamp ^ ((std::process::id() as u128) << 32) ^ u128::from(attempt);
+            staging = parent.join(format!(".{name}.import-{mixed}"));
+        }
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&staging)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&staging);
+        match created {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if attempt == 99 {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    fs::create_dir_all(&staging)?;
 
-    if let Err(error) = extract_into(&mut archive, &staging) {
+    if let Err(error) =
+        extract_into(&mut archive, &staging).and_then(|()| validate_staging(&staging))
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = normalize_modes(&staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -120,10 +256,15 @@ pub fn import_config(src: &Path, config_dir: &Path) -> Result<Option<PathBuf>, C
     };
 
     if let Err(error) = fs::rename(&staging, config_dir) {
-        if let Some(backup) = &backup {
-            let _ = fs::rename(backup, config_dir);
-        }
         let _ = fs::remove_dir_all(&staging);
+        if let Some(backup) = &backup {
+            fs::rename(backup, config_dir).map_err(|restore_error| {
+                ConfigError::Io(io::Error::other(format!(
+                    "falha ao restaurar configuração anterior de {}: {restore_error} (erro original: {error})",
+                    backup.display()
+                )))
+            })?;
+        }
         return Err(error.into());
     }
 
@@ -135,6 +276,9 @@ fn extract_into(
     destination: &Path,
 ) -> Result<(), ConfigError> {
     let entries = archive.entries().map_err(io::Error::other)?;
+    let mut count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut saw_item = false;
     for entry in entries {
         let mut entry = entry.map_err(io::Error::other)?;
         let name = entry
@@ -142,6 +286,25 @@ fn extract_into(
             .map_err(io::Error::other)?
             .to_string_lossy()
             .into_owned();
+
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(ConfigError::ArchiveTooLarge { entry: name });
+        }
+        let size = entry.header().size().map_err(io::Error::other)?;
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err(ConfigError::ArchiveTooLarge { entry: name });
+        }
+        // Allowlist do componente de topo.
+        let top_level = Path::new(&name)
+            .components()
+            .next()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned());
+        match top_level.as_deref() {
+            Some(top) if SYNC_ITEMS.contains(&top) => saw_item = true,
+            _ => return Err(ConfigError::UnsafeArchiveEntry { entry: name }),
+        }
 
         let kind = entry.header().entry_type();
         if !is_safe_name(&name) || !is_supported_kind(kind) {
@@ -152,6 +315,11 @@ fn extract_into(
         if !unpacked {
             return Err(ConfigError::UnsafeArchiveEntry { entry: name });
         }
+    }
+    if count == 0 || !saw_item {
+        return Err(ConfigError::UnsafeArchiveEntry {
+            entry: "<pacote vazio ou sem itens reconhecidos>".to_owned(),
+        });
     }
     Ok(())
 }
@@ -339,6 +507,72 @@ mod tests {
             "nada pode escapar do diretório de configuração"
         );
         assert!(!target.exists(), "falha não deve deixar diretório parcial");
+    }
+
+    #[test]
+    fn import_rejects_unknown_top_level_entry() {
+        let work = tempfile::tempdir().expect("cria destino");
+        let package = work.path().join("desconhecido.tar.gz");
+        let file = fs::File::create(&package).expect("cria pacote");
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_path("evil.txt").expect("path");
+        header.set_cksum();
+        builder.append(&header, &b"abc"[..]).expect("entrada");
+        let encoder = builder.into_inner().expect("finaliza");
+        encoder.finish().expect("gzip");
+
+        let target = work.path().join("arandu");
+        let error = import_config(&package, &target).expect_err("topo desconhecido deve falhar");
+        assert!(
+            matches!(error, crate::ConfigError::UnsafeArchiveEntry { .. }),
+            "erro inesperado: {error:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn import_rejects_invalid_config_toml_before_swap() {
+        let work = tempfile::tempdir().expect("cria destino");
+        let origin = tempfile::tempdir().expect("origem");
+        fs::write(origin.path().join("config.toml"), "inexistente = 1\n").expect("config inválida");
+        let package = work.path().join("invalido.tar.gz");
+        // Exporta via tar direto (a origem inválida não deve ser validada no export).
+        let file = fs::File::create(&package).expect("cria pacote");
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(encoder);
+        builder
+            .append_path_with_name(origin.path().join("config.toml"), "config.toml")
+            .expect("entrada");
+        let encoder = builder.into_inner().expect("finaliza");
+        encoder.finish().expect("gzip");
+
+        let target = work.path().join("arandu");
+        let error = import_config(&package, &target).expect_err("config inválida deve falhar");
+        assert!(
+            matches!(error, crate::ConfigError::Toml(_)),
+            "erro inesperado: {error:?}"
+        );
+        assert!(!target.exists(), "config anterior não deve ser tocada");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_rejects_symlinks_and_dest_inside_config_dir() {
+        use std::os::unix::fs::symlink;
+        let origin = config_tree();
+        symlink("/etc/passwd", origin.path().join("themes/link.toml")).expect("symlink");
+        let work = tempfile::tempdir().expect("cria destino");
+        let package = work.path().join("cfg.tar.gz");
+        assert!(export_config(origin.path(), &package).is_err());
+
+        let clean = config_tree();
+        let inside = clean.path().join("dentro.tar.gz");
+        assert!(export_config(clean.path(), &inside).is_err());
     }
 
     #[test]

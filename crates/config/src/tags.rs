@@ -300,13 +300,18 @@ mod tests {
     fn load_drops_invalid_tags_and_relative_keys() {
         let dir = tempfile::tempdir().expect("diretório temporário");
         let path = dir.path().join("tags.toml");
+        // Caminho absoluto portável (no Windows, "/absoluto.txt" não é absoluto).
+        let absolute = dir.path().join("absoluto.txt");
+        let quoted = format!("{:?}", absolute.to_string_lossy());
         std::fs::write(
             &path,
-            "[tags]\n\"relativo.txt\" = [\"ok\"]\n\"/absoluto.txt\" = [\"valida\", \"\", \"a,b\"]\n",
+            format!(
+                "[tags]\n\"relativo.txt\" = [\"ok\"]\n{quoted} = [\"valida\", \"\", \"a,b\"]\n"
+            ),
         )
         .expect("escreve tags");
         let loaded = TagsStore::load_from(&path).expect("carrega tags");
-        assert_eq!(loaded.tags_of("/absoluto.txt"), vec!["valida".to_owned()]);
+        assert_eq!(loaded.tags_of(&absolute), vec!["valida".to_owned()]);
         assert!(loaded.tags_of("relativo.txt").is_empty());
     }
 

@@ -262,7 +262,9 @@ mod tests {
         assert_eq!(format_size(1024u64.pow(6)), "1.0 EiB");
     }
 
-    #[cfg(unix)]
+    // Só Linux: o APFS (macOS) rejeita nomes não-UTF8 já na criação do arquivo.
+    // O código de produção (lossy) é multiplataforma; o teste precisa de FS que os aceite.
+    #[cfg(target_os = "linux")]
     #[test]
     fn lists_non_utf8_names_with_exact_path() {
         use std::os::unix::ffi::OsStringExt;

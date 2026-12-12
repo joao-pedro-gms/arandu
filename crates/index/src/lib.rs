@@ -150,6 +150,12 @@ impl Indexer {
     ) -> Vec<IndexEntry> {
         let mut entries = Vec::new();
         on_progress(0);
+        // Valida a raiz (a assinatura infallible não propaga IndexError:
+        // raiz inválida resulta em índice vazio, como em `scan`).
+        match fs::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return entries,
+        }
 
         let walker = WalkDir::new(root)
             .follow_links(false)
@@ -169,13 +175,13 @@ impl Indexer {
             }
 
             let path = item.path();
-            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
+            // Nomes não-UTF8 são mantidos via lossy (o path permanece exato).
+            let name = item.file_name().to_string_lossy().into_owned();
 
-            // `symlink_metadata` não segue o link, mantendo o scan dentro da
-            // árvore mesmo quando o link aponta para fora.
-            let Ok(metadata) = fs::symlink_metadata(path) else {
+            // Com `follow_links(false)`, `DirEntry::metadata` equivale a
+            // `symlink_metadata` (verificado no fonte do walkdir), sem
+            // seguir links para fora da árvore.
+            let Ok(metadata) = item.metadata() else {
                 continue;
             };
 
@@ -237,7 +243,14 @@ impl FuzzyMatcher {
         if query.is_empty() {
             return Some(0);
         }
+        let lowered: Vec<char> = query.to_lowercase().chars().collect();
+        self.matches_lowered(&lowered, entry)
+    }
 
+    fn matches_lowered(&self, query: &[char], entry: &IndexEntry) -> Option<u32> {
+        if query.is_empty() {
+            return Some(0);
+        }
         let name = score_text(query, &entry.name);
         let path = score_text(query, &entry.path.to_string_lossy());
         match (name, path) {
@@ -248,41 +261,81 @@ impl FuzzyMatcher {
     }
 }
 
-/// Pontua uma subsequência `query` dentro de `text`.
-fn score_text(query: &str, text: &str) -> Option<u32> {
-    let query: Vec<char> = query.to_lowercase().chars().collect();
+/// Início de palavra: começo do texto, após separador, ou fronteira
+/// camelCase (anterior minúscula/dígito e atual maiúscula, no texto original).
+fn at_word_start(orig: &[char], index: usize) -> bool {
+    if index == 0 {
+        return true;
+    }
+    let previous = orig[index - 1];
+    if matches!(previous, '/' | '\\' | '-' | '_' | '.' | ' ' | '\t') {
+        return true;
+    }
+    (previous.is_lowercase() || previous.is_ascii_digit()) && orig[index].is_uppercase()
+}
+
+fn greedy_score(query: &[char], lowered: &[char], orig: &[char], forward: bool) -> Option<u32> {
+    let mut score = 0u32;
+    let mut previous_match: Option<usize> = None;
+    let mut matched = 0usize;
+    let indices: Vec<usize> = if forward {
+        (0..lowered.len()).collect()
+    } else {
+        (0..lowered.len()).rev().collect()
+    };
+    for index in indices {
+        if matched >= query.len() {
+            break;
+        }
+        let query_char = if forward {
+            query[matched]
+        } else {
+            query[query.len() - 1 - matched]
+        };
+        if lowered[index] != query_char {
+            continue;
+        }
+        score = score.saturating_add(16);
+        let consecutive = match previous_match {
+            Some(previous) if forward => previous + 1 == index,
+            Some(previous) => index + 1 == previous,
+            None => false,
+        };
+        if consecutive {
+            score = score.saturating_add(20);
+        }
+        if at_word_start(orig, index) {
+            score = score.saturating_add(12);
+        }
+        previous_match = Some(index);
+        matched += 1;
+    }
+    (matched == query.len()).then_some(score)
+}
+
+/// Pontua uma subsequência `query` (já em minúsculas) dentro de `text`.
+/// Tenta alinhamentos greedy para frente e para trás e fica com o melhor.
+fn score_text(query: &[char], text: &str) -> Option<u32> {
     if query.is_empty() {
         return Some(0);
     }
-    let chars: Vec<char> = text.to_lowercase().chars().collect();
-
-    let mut score = 0u32;
-    let mut next = 0usize;
-    let mut previous_match: Option<usize> = None;
-
-    for (index, &character) in chars.iter().enumerate() {
-        if next >= query.len() {
-            break;
-        }
-        if character != query[next] {
-            continue;
-        }
-
-        score = score.saturating_add(16);
-        if previous_match.is_some_and(|previous| previous + 1 == index) {
-            score = score.saturating_add(20);
-        }
-        let at_word_start =
-            index == 0 || matches!(chars[index - 1], '/' | '\\' | '-' | '_' | '.' | ' ' | '\t');
-        if at_word_start {
-            score = score.saturating_add(12);
-        }
-
-        previous_match = Some(index);
-        next += 1;
+    let orig: Vec<char> = text.chars().collect();
+    let lowered: Vec<char> = text.to_lowercase().chars().collect();
+    // `to_lowercase` pode expandir caracteres; só usa camelCase quando os
+    // índices alinham 1:1, caso contrário o `orig` é espelhado no lowered.
+    let orig_aligned: Vec<char> = if orig.len() == lowered.len() {
+        orig
+    } else {
+        lowered.clone()
+    };
+    let forward = greedy_score(query, &lowered, &orig_aligned, true);
+    let backward = greedy_score(query, &lowered, &orig_aligned, false);
+    match (forward, backward) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-
-    (next == query.len()).then_some(score)
 }
 
 /// Índice em memória compartilhável entre a UI e threads de background.
@@ -340,6 +393,8 @@ impl IndexStore {
         }
 
         let matcher = FuzzyMatcher::new();
+        // Query em minúsculas UMA vez por busca (não por entrada/texto).
+        let lowered: Vec<char> = query.to_lowercase().chars().collect();
         let guard = self
             .entries
             .lock()
@@ -347,15 +402,25 @@ impl IndexStore {
 
         let mut scored: Vec<(u32, &IndexEntry)> = guard
             .iter()
-            .filter_map(|entry| matcher.matches(query, entry).map(|score| (score, entry)))
+            .filter_map(|entry| {
+                matcher
+                    .matches_lowered(&lowered, entry)
+                    .map(|score| (score, entry))
+            })
             .collect();
 
-        scored.sort_by(|(score_a, entry_a), (score_b, entry_b)| {
+        let ordering = |(score_a, entry_a): &(u32, &IndexEntry),
+                        (score_b, entry_b): &(u32, &IndexEntry)| {
             score_b
                 .cmp(score_a)
                 .then_with(|| entry_a.path.cmp(&entry_b.path))
-        });
-        scored.truncate(limit);
+        };
+        if scored.len() > limit {
+            // Top-k: particiona os `limit` melhores sem ordenar tudo.
+            scored.select_nth_unstable_by(limit - 1, ordering);
+            scored.truncate(limit);
+        }
+        scored.sort_by(ordering);
         scored
             .into_iter()
             .map(|(score, entry)| (score, entry.clone()))
@@ -543,6 +608,58 @@ mod tests {
         assert_eq!(store.len(), 1);
         assert!(store.search("antigo", 10).is_empty());
         assert_eq!(store.search("novo", 10)[0].1.name, "novo.txt");
+    }
+
+    #[test]
+    fn backward_greedy_prefers_late_consecutive_match() {
+        // Forward puro: a(0)=28, b(1)=36, c(5)=16 -> 80.
+        // Backward: c(5)=16, b(4)=36, a(3)=36 -> 88 (melhor).
+        let score = score_text(&['a', 'b', 'c'], "abXabc").expect("match");
+        assert_eq!(score, 88);
+    }
+
+    #[test]
+    fn camelcase_boundary_scores_like_word_start() {
+        let camel = score_text(&['f', 'b'], "fooBar").expect("camel");
+        let plain = score_text(&['f', 'b'], "foobar").expect("plain");
+        assert!(camel > plain, "camel={camel} plain={plain}");
+        // 'b' em fooBar: 16 + 12 (camel) = 28; 'f': 16+12; total 56.
+        assert_eq!(camel, 56);
+    }
+
+    #[test]
+    fn scan_with_progress_invalid_root_is_empty() {
+        let cancel = AtomicBool::new(false);
+        let entries =
+            Indexer::new().scan_with_progress(Path::new("/nao/existe/arandu"), &cancel, |_| {});
+        assert!(entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_keeps_non_utf8_names_lossy() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw = std::ffi::OsStr::from_bytes(b"arquivo-\xff.txt");
+        fs::write(dir.path().join(raw), b"x").expect("arquivo");
+        let entries = scan_all(dir.path());
+        assert_eq!(entries.len(), 1);
+        // Path permanece exato; name é lossy.
+        assert_eq!(entries[0].path, dir.path().join(raw));
+        assert!(entries[0].name.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn search_top_k_keeps_best_with_limit() {
+        let store = IndexStore::new();
+        let mut entries: Vec<_> = (0..50)
+            .map(|i| entry(&format!("a-b-c-{i}.txt"), &format!("/tmp/a-b-c-{i}.txt")))
+            .collect();
+        entries.push(entry("abc.txt", "/tmp/abc.txt"));
+        store.update(entries);
+        let results = store.search("abc", 3);
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].1.name, "abc.txt");
     }
 
     #[test]

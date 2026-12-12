@@ -182,19 +182,18 @@ impl AranduApp {
         let open_with_default = self.action_pressed(Action::OpenWithDefault, &pressed);
         let open_with = self.action_pressed(Action::OpenWith, &pressed);
 
+        // Dispatch exclusivo: no máximo um toggle por frame (ordem de
+        // prioridade como antes). A navegação abaixo segue composável —
+        // setas/Enter são teclas distintas que se combinam de propósito.
         if toggle_preview {
             self.preview.visible = !self.preview.visible;
-        }
-        if toggle_git {
+        } else if toggle_git {
             self.toggle_git_panel();
-        }
-        if toggle_git_log {
+        } else if toggle_git_log {
             self.open_git_log();
-        }
-        if toggle_view_mode {
+        } else if toggle_view_mode {
             self.active_panel_mut().toggle_view_mode();
-        }
-        if toggle_panel {
+        } else if toggle_panel {
             self.active = self.active.other();
         }
 
@@ -368,45 +367,36 @@ impl AranduApp {
                 }
             }
         }
+        // Ações-ferramenta exclusivas: uma por frame, na ordem acima.
+        // Antes, Copy+Delete (ou Move+Undo) no mesmo frame disparavam
+        // juntos — combinação destrutiva acidental via key-repeat/paste.
         if copy {
             self.start_transfer(OpKind::Copy);
-        }
-        if moving {
+        } else if moving {
             self.start_transfer(OpKind::Move);
-        }
-        if rename {
+        } else if rename {
             self.start_rename();
-        }
-        if tag_files {
+        } else if tag_files {
             self.start_tag_editor();
-        }
-        if checksums {
+        } else if checksums {
             self.start_checksums();
-        }
-        if batch_rename {
+        } else if batch_rename {
             self.start_batch_rename();
-        }
-        if compress {
+        } else if compress {
             self.start_compress();
-        }
-        if extract {
+        } else if extract {
             self.start_extract();
-        }
-        if open_with_default {
+        } else if open_with_default {
             self.open_with_default();
         } else if open_with {
             self.start_open_with();
-        }
-        if delete && !git_consumed_delete {
+        } else if delete && !git_consumed_delete {
             self.request_delete();
-        }
-        if undo {
+        } else if undo {
             self.undo_last();
-        }
-        if cycle_theme {
+        } else if cycle_theme {
             self.cycle_theme(ctx);
-        }
-        if quit {
+        } else if quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

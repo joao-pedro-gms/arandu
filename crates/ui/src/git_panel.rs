@@ -991,6 +991,11 @@ impl AranduApp {
                     .desired_rows(2)
                     .desired_width(f32::INFINITY);
                 let response = ui.add(editor);
+                // Esc devolve o foco (os atalhos globais, suspensos enquanto
+                // se digita, voltam no próximo frame).
+                if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    response.surrender_focus();
+                }
                 self.git.commit_focused = response.has_focus();
 
                 let enabled = has_staged

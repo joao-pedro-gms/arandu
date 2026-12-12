@@ -16,6 +16,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod dialogs;
 mod git_panel;
 mod input;
+mod jobs;
 mod panel;
 
 use dialogs::{
@@ -32,6 +33,7 @@ use git_panel::GitAction;
 #[cfg(test)]
 use git_panel::GitConfirm;
 use git_panel::GitState;
+use jobs::Job;
 
 use preview::PreviewState;
 #[cfg(test)]
@@ -48,7 +50,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arandu_config::{Action, Config, Keymap, TagsStore, Theme, extension_key};
@@ -244,7 +246,7 @@ impl OpenExecutor for SystemOpenExecutor {
 /// A thread é independente da UI: o resultado chega pelo canal e é drenado em
 /// [`AranduApp::pump_archive_jobs`]. Fechar o diálogo não cancela o trabalho.
 struct ArchiveJob {
-    receiver: Receiver<(PathBuf, Result<(), String>)>,
+    job: Job<(PathBuf, Result<(), String>)>,
     /// Diretório a recarregar quando o trabalho terminar.
     reload_dir: PathBuf,
 }
@@ -263,7 +265,7 @@ struct PluginRun {
 
 /// Comando de plugin em andamento em background.
 struct PluginJob {
-    receiver: Receiver<PluginRun>,
+    job: Job<PluginRun>,
 }
 
 /// Evento enviado pela thread de indexação.
@@ -297,7 +299,7 @@ struct QuickOpenState {
     /// Pede recomputação dos resultados no próximo frame.
     dirty: bool,
     store: IndexStore,
-    receiver: Option<Receiver<IndexScanEvent>>,
+    job: Job<IndexScanEvent>,
     /// Cancelamento compartilhado com a thread de scan.
     cancel: Arc<AtomicBool>,
     status: IndexScanStatus,
@@ -321,7 +323,7 @@ impl Default for QuickOpenState {
             last_query: String::new(),
             dirty: false,
             store: IndexStore::new(),
-            receiver: None,
+            job: Job::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             status: IndexScanStatus::Idle,
             scanned: 0,
@@ -561,17 +563,17 @@ impl AranduApp {
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        if self.left.load_receiver.is_some()
-            || self.right.load_receiver.is_some()
+        if self.left.load_job.is_running()
+            || self.right.load_job.is_running()
             || self.compress_job.is_some()
             || self.extract_job.is_some()
             || self.batch_rename_job.is_some()
-            || self.git.receiver.is_some()
-            || self.git.action_receiver.is_some()
-            || self.git.log_receiver.is_some()
-            || self.git.blame_receiver.is_some()
-            || self.git.branches_receiver.is_some()
-            || self.git.stashes_receiver.is_some()
+            || self.git.status_job.is_running()
+            || self.git.action_job.is_running()
+            || self.git.log_job.is_running()
+            || self.git.blame_job.is_running()
+            || self.git.branches_job.is_running()
+            || self.git.stashes_job.is_running()
             || self.plugin_job.is_some()
         {
             ctx.request_repaint();
@@ -844,9 +846,9 @@ impl AranduApp {
             return;
         }
 
-        let (sender, receiver) = mpsc::channel();
         let thread_paths = paths.clone();
-        std::thread::spawn(move || {
+        let mut job = Job::default();
+        job.spawn_streaming(move |sender| {
             for (index, path) in thread_paths.into_iter().enumerate() {
                 let result = sha256_file(&path)
                     .and_then(|sha256| md5_file(&path).map(|md5| FileHashes { sha256, md5 }))
@@ -862,7 +864,7 @@ impl AranduApp {
         self.dialog = Some(Dialog::Checksums(ChecksumsDialog {
             paths,
             results: vec![None; count],
-            receiver: Some(receiver),
+            job,
         }));
         self.ops.notice = None;
     }
@@ -872,17 +874,13 @@ impl AranduApp {
         let Some(Dialog::Checksums(dialog)) = self.dialog.as_mut() else {
             return;
         };
-        let received: Vec<(usize, Result<FileHashes, String>)> = match &dialog.receiver {
-            Some(receiver) => receiver.try_iter().collect(),
-            None => return,
-        };
-        for (index, result) in received {
+        for (index, result) in dialog.job.poll_all() {
             if let Some(slot) = dialog.results.get_mut(index) {
                 *slot = Some(result);
             }
         }
         if dialog.results.iter().all(Option::is_some) {
-            dialog.receiver = None;
+            dialog.job.clear();
         }
     }
 
@@ -926,63 +924,63 @@ impl AranduApp {
         if self.batch_rename_job.is_some() {
             return;
         }
-        let (sender, receiver) = mpsc::channel();
-        self.batch_rename_job = Some(BatchRenameJob { receiver });
-        std::thread::spawn(move || {
-            let mut succeeded = 0_usize;
-            let mut failures: Vec<(PathBuf, String)> = Vec::new();
-            let mut touched: Vec<PathBuf> = Vec::new();
+        self.batch_rename_job = Some(BatchRenameJob {
+            job: Job::spawned(move || {
+                let mut succeeded = 0_usize;
+                let mut failures: Vec<(PathBuf, String)> = Vec::new();
+                let mut touched: Vec<PathBuf> = Vec::new();
 
-            for (path, new_name) in renames {
-                let Some(parent) = path.parent() else {
-                    failures.push((path, rust_i18n::t!("batch_rename_no_parent").to_string()));
-                    continue;
-                };
-                let new_name = new_name.trim();
-                let target = parent.join(new_name);
-                if target == path {
-                    succeeded += 1;
-                    continue;
-                }
-                // Re-checagem imediatamente antes do rename: algo pode ter
-                // criado o destino entre a validação do diálogo e aqui.
-                // Nunca sobrescreve; registra falha por item (superfície:
-                // `BatchRenameOutcome.failures`, exibida no modal/notícia).
-                // Exceção: destino que é o próprio arquivo (ex.: rename
-                // só-de-caixa em filesystem case-insensitive, detectado por
-                // igualdade de `canonicalize`) é permitido.
-                if std::fs::symlink_metadata(&target).is_ok() {
-                    let same_file =
-                        match (std::fs::canonicalize(&path), std::fs::canonicalize(&target)) {
-                            (Ok(source), Ok(dest)) => source == dest,
-                            _ => false,
-                        };
-                    if !same_file {
-                        failures.push((
-                            path,
-                            rust_i18n::t!("batch_rename_exists", name = new_name).to_string(),
-                        ));
+                for (path, new_name) in renames {
+                    let Some(parent) = path.parent() else {
+                        failures.push((path, rust_i18n::t!("batch_rename_no_parent").to_string()));
+                        continue;
+                    };
+                    let new_name = new_name.trim();
+                    let target = parent.join(new_name);
+                    if target == path {
+                        succeeded += 1;
                         continue;
                     }
-                }
-                match std::fs::rename(&path, &target) {
-                    Ok(()) => {
-                        succeeded += 1;
-                        if !touched.iter().any(|dir| dir == parent) {
-                            touched.push(parent.to_path_buf());
+                    // Re-checagem imediatamente antes do rename: algo pode ter
+                    // criado o destino entre a validação do diálogo e aqui.
+                    // Nunca sobrescreve; registra falha por item (superfície:
+                    // `BatchRenameOutcome.failures`, exibida no modal/notícia).
+                    // Exceção: destino que é o próprio arquivo (ex.: rename
+                    // só-de-caixa em filesystem case-insensitive, detectado por
+                    // igualdade de `canonicalize`) é permitido.
+                    if std::fs::symlink_metadata(&target).is_ok() {
+                        let same_file =
+                            match (std::fs::canonicalize(&path), std::fs::canonicalize(&target)) {
+                                (Ok(source), Ok(dest)) => source == dest,
+                                _ => false,
+                            };
+                        if !same_file {
+                            failures.push((
+                                path,
+                                rust_i18n::t!("batch_rename_exists", name = new_name).to_string(),
+                            ));
+                            continue;
                         }
                     }
-                    Err(error) => failures.push((path, error.to_string())),
+                    match std::fs::rename(&path, &target) {
+                        Ok(()) => {
+                            succeeded += 1;
+                            if !touched.iter().any(|dir| dir == parent) {
+                                touched.push(parent.to_path_buf());
+                            }
+                        }
+                        Err(error) => failures.push((path, error.to_string())),
+                    }
                 }
-            }
 
-            let _ = sender.send((
-                BatchRenameOutcome {
-                    succeeded,
-                    failures,
-                },
-                touched,
-            ));
+                (
+                    BatchRenameOutcome {
+                        succeeded,
+                        failures,
+                    },
+                    touched,
+                )
+            }),
         });
         if let Some(Dialog::BatchRename(dialog)) = self.dialog.as_mut() {
             dialog.running = true;
@@ -994,8 +992,8 @@ impl AranduApp {
     fn pump_batch_rename(&mut self) {
         let received = self
             .batch_rename_job
-            .as_ref()
-            .and_then(|job| job.receiver.try_recv().ok());
+            .as_mut()
+            .and_then(|job| job.job.poll());
         let Some((outcome, touched)) = received else {
             return;
         };
@@ -1049,20 +1047,18 @@ impl AranduApp {
             return;
         };
         let destination = dialog.destination_dir.join(&name);
-        let (sender, receiver) = mpsc::channel();
         let sources = dialog.sources;
         let thread_destination = destination.clone();
-        std::thread::spawn(move || {
+        let job = Job::spawned(move || {
             let result = match format {
                 ArchiveFormat::Zip => archive::create_zip(&sources, &thread_destination),
                 ArchiveFormat::Tar => archive::create_tar(&sources, &thread_destination),
             }
             .map_err(|error| error.to_string());
-            // Canal descartado = app encerrado; a thread termina sozinha.
-            let _ = sender.send((thread_destination, result));
+            (thread_destination, result)
         });
         self.compress_job = Some(ArchiveJob {
-            receiver,
+            job,
             reload_dir: dialog.destination_dir,
         });
         self.ops.notice = Some(Notice::info(rust_i18n::t!("compressing").to_string()));
@@ -1098,17 +1094,15 @@ impl AranduApp {
 
         let stem = archive_stem(&path);
         let destination = ops::unique_destination(&cwd, &stem);
-        let (sender, receiver) = mpsc::channel();
         let thread_archive = path.clone();
         let thread_destination = destination.clone();
-        std::thread::spawn(move || {
+        let job = Job::spawned(move || {
             let result = archive::extract(&thread_archive, &thread_destination)
                 .map_err(|error| error.to_string());
-            // Canal descartado = app encerrado; a thread termina sozinha.
-            let _ = sender.send((thread_destination, result));
+            (thread_destination, result)
         });
         self.extract_job = Some(ArchiveJob {
-            receiver,
+            job,
             reload_dir: cwd,
         });
         self.ops.notice = Some(Notice::info(rust_i18n::t!("extracting").to_string()));
@@ -1217,16 +1211,16 @@ impl AranduApp {
 
     /// Drena os trabalhos de compressão/extração sem bloquear.
     fn pump_archive_jobs(&mut self) {
-        if let Some(job) = &self.compress_job
-            && let Ok((destination, result)) = job.receiver.try_recv()
+        if let Some(job) = &mut self.compress_job
+            && let Some((destination, result)) = job.job.poll()
         {
             let reload = job.reload_dir.clone();
             self.compress_job = None;
             self.ops.notice = Some(archive_notice(&destination, result, true));
             self.reload_dir(&reload);
         }
-        if let Some(job) = &self.extract_job
-            && let Ok((destination, result)) = job.receiver.try_recv()
+        if let Some(job) = &mut self.extract_job
+            && let Some((destination, result)) = job.job.poll()
         {
             let reload = job.reload_dir.clone();
             self.extract_job = None;
@@ -1272,20 +1266,18 @@ impl AranduApp {
 
     /// Inicia o scan do diretório home em uma thread própria.
     fn start_index_scan(&mut self) {
-        if self.quick_open.receiver.is_some() {
+        if self.quick_open.job.is_running() {
             return;
         }
 
         let root = home_directory();
         let cancel = Arc::clone(&self.quick_open.cancel);
         cancel.store(false, Ordering::Relaxed);
-        let (sender, receiver) = mpsc::channel();
-        self.quick_open.receiver = Some(receiver);
         self.quick_open.status = IndexScanStatus::Scanning;
         self.quick_open.scanned = 0;
         self.quick_open.truncated = false;
 
-        std::thread::spawn(move || {
+        self.quick_open.job.spawn_streaming(move |sender| {
             let progress_sender = sender.clone();
             let outcome = Indexer::new().scan_outcome(&root, &cancel, |count| {
                 let _ = progress_sender.send(IndexScanEvent::Progress(count));
@@ -1300,12 +1292,10 @@ impl AranduApp {
         let mut progress = None;
         let mut finished = None;
 
-        if let Some(receiver) = &self.quick_open.receiver {
-            while let Ok(event) = receiver.try_recv() {
-                match event {
-                    IndexScanEvent::Progress(count) => progress = Some(count),
-                    IndexScanEvent::Done(outcome) => finished = Some(outcome),
-                }
+        for event in self.quick_open.job.poll_all() {
+            match event {
+                IndexScanEvent::Progress(count) => progress = Some(count),
+                IndexScanEvent::Done(outcome) => finished = Some(outcome),
             }
         }
 
@@ -1321,12 +1311,12 @@ impl AranduApp {
             }
             self.quick_open.status = IndexScanStatus::Ready;
             self.quick_open.scanned = self.quick_open.store.len();
-            self.quick_open.receiver = None;
+            self.quick_open.job.clear();
             self.quick_open.last_scan = Some(Instant::now());
             self.quick_open.dirty = true;
         }
 
-        if self.quick_open.receiver.is_some() {
+        if self.quick_open.job.is_running() {
             ctx.request_repaint();
         }
     }
@@ -1648,7 +1638,9 @@ impl AranduApp {
             return;
         };
         let (sender, receiver) = mpsc::channel();
-        self.plugin_job = Some(PluginJob { receiver });
+        self.plugin_job = Some(PluginJob {
+            job: Job::with_receiver(receiver),
+        });
         let job_name = name.clone();
         let spawned = std::thread::Builder::new()
             .name("arandu-plugin".into())
@@ -1674,16 +1666,8 @@ impl AranduApp {
 
     /// Drena o resultado do comando de plugin em background.
     fn pump_plugins(&mut self) {
-        let Some(job) = self.plugin_job.as_ref() else {
+        let Some(result) = self.plugin_job.as_mut().and_then(|job| job.job.poll()) else {
             return;
-        };
-        let result = match job.receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.plugin_job = None;
-                return;
-            }
         };
         self.plugin_job = None;
         let PluginRun {
@@ -1998,7 +1982,7 @@ impl AranduApp {
     /// Se o cálculo de checksums terminou — usado em testes.
     #[cfg(test)]
     fn checksums_done(&self) -> bool {
-        matches!(&self.dialog, Some(Dialog::Checksums(dialog)) if dialog.receiver.is_none())
+        matches!(&self.dialog, Some(Dialog::Checksums(dialog)) if !dialog.job.is_running())
     }
 
     /// Hashes calculados, na ordem dos alvos — usado em testes.
@@ -2106,14 +2090,14 @@ mod tests {
     /// Espera a recarga assíncrona do painel ser aplicada via `pump_load`.
     fn settle_panel_load(panel: &mut PanelState) {
         for _ in 0..200 {
-            if panel.load_receiver.is_none() {
+            if !panel.load_job.is_running() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
             panel.pump_load();
         }
         assert!(
-            panel.load_receiver.is_none(),
+            !panel.load_job.is_running(),
             "recarga assíncrona deveria terminar"
         );
     }
@@ -2221,7 +2205,7 @@ mod tests {
         let path = dir.path().join("novo.txt");
         app.git_toggle(path.clone(), true);
         assert!(
-            app.git.action_receiver.is_some(),
+            app.git.action_job.is_running(),
             "mutação deveria voar em background"
         );
         assert!(
@@ -2247,7 +2231,7 @@ mod tests {
             }
         }
         assert!(staged, "arquivo deveria terminar preparado após o pump");
-        assert!(app.git.action_receiver.is_none());
+        assert!(!app.git.action_job.is_running());
     }
 
     #[test]
@@ -2427,13 +2411,13 @@ mod tests {
         app.git.tab = GitTab::Log;
 
         app.request_git_log(false);
-        assert!(app.git.log_receiver.is_some(), "consulta deveria voar");
+        assert!(app.git.log_job.is_running(), "consulta deveria voar");
         // Em voo, o marcador ainda não pode estar aplicado.
         assert_eq!(app.git.log_dir, None);
 
         // Substitui o receiver pela resposta (já pronta) do diretório A.
         let (sender, receiver) = mpsc::channel();
-        app.git.log_receiver = Some(receiver);
+        app.git.log_job = super::jobs::Job::with_receiver(receiver);
         sender
             .send((dir_a.path().to_path_buf(), Ok(Vec::new())))
             .expect("envia resultado A");
@@ -2442,17 +2426,17 @@ mod tests {
         // pode deixar `log_dir` marcado para A.
         app.left.cwd = dir_b.path().to_path_buf();
         app.pump_git_log();
-        assert!(app.git.log_receiver.is_none(), "receiver deveria drenar");
+        assert!(!app.git.log_job.is_running(), "receiver deveria drenar");
         assert_eq!(app.git.log_dir, None, "descarte não marca o diretório");
 
         // Ao voltar para A, a aba Log deve pedir a consulta de novo.
         app.left.cwd = dir_a.path().to_path_buf();
         app.request_git_log(false);
         assert!(
-            app.git.log_receiver.is_some(),
+            app.git.log_job.is_running(),
             "resultado descartado deve ser re-solicitável"
         );
-        app.git.log_receiver = None;
+        app.git.log_job.clear();
     }
 
     /// Abre o painel Git e espera o primeiro status assíncrono.
@@ -2793,7 +2777,7 @@ mod tests {
         app.open_quick_open();
 
         assert!(app.quick_open.open);
-        assert!(app.quick_open.receiver.is_none());
+        assert!(!app.quick_open.job.is_running());
         assert_eq!(app.quick_open.store.len(), 1);
         assert!(app.quick_open.query.is_empty());
     }
@@ -3100,7 +3084,7 @@ mod tests {
 
         // Uma resposta de geração antiga é descartada em vez de ir ao cache.
         let (sender, receiver) = mpsc::channel();
-        app.preview.receiver = Some(receiver);
+        app.preview.load_job = super::jobs::Job::with_receiver(receiver);
         sender
             .send((
                 first_generation,

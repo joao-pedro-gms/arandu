@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 
 use arandu_core::fs::{CoreError, Entry, format_size, list_dir};
 
+use super::jobs::Job;
 use super::{GRID_ROW_H, ROW_H};
 
 use egui::{
@@ -137,7 +137,7 @@ pub struct PanelState {
     /// Geração da última recarga assíncrona pedida.
     pub(super) load_generation: u64,
     /// Recarga assíncrona em voo: `(geração, diretório, resultado)`.
-    pub(super) load_receiver: Option<Receiver<PanelLoad>>,
+    pub(super) load_job: Job<PanelLoad>,
     /// Caminho a focar quando a recarga em voo for aplicada (quick-open).
     pub(super) pending_reveal: Option<PathBuf>,
 }
@@ -161,7 +161,7 @@ impl PanelState {
             pending_scroll: None,
             entries_generation: 0,
             load_generation: 0,
-            load_receiver: None,
+            load_job: Job::default(),
             pending_reveal: None,
         };
         // Carga inicial síncrona na startup (os testes diretos de painel
@@ -190,11 +190,9 @@ impl PanelState {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let dir = self.cwd.clone();
-        let (sender, receiver) = mpsc::channel();
-        self.load_receiver = Some(receiver);
-        std::thread::spawn(move || {
+        self.load_job.spawn(move || {
             let result = list_dir(&dir);
-            let _ = sender.send((generation, dir, result));
+            (generation, dir, result)
         });
     }
 
@@ -268,19 +266,9 @@ impl PanelState {
     /// Drena a recarga assíncrona em voo, se houver resultado pronto.
     /// Resultados de uma geração/diretório superado são descartados.
     pub(super) fn pump_load(&mut self) {
-        let Some(receiver) = self.load_receiver.as_ref() else {
+        let Some((generation, dir, entries)) = self.load_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.load_receiver = None;
-                return;
-            }
-        };
-        self.load_receiver = None;
-        let (generation, dir, entries) = result;
         if generation != self.load_generation || dir != self.cwd {
             return;
         }
@@ -315,7 +303,7 @@ impl PanelState {
         if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
             self.select(index, false);
             self.ensure_focus_visible();
-        } else if self.load_receiver.is_some() {
+        } else if self.load_job.is_running() {
             // A listagem do diretório ainda está em voo: focar quando aplicar.
             self.pending_reveal = Some(path.to_path_buf());
         }

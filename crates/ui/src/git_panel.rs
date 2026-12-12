@@ -6,7 +6,6 @@
 //! os tipos daqui via `pub(super)`.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 use arandu_config::Action;
@@ -17,6 +16,7 @@ use arandu_git::{
 use egui::{Align, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 
 use super::AranduApp;
+use super::jobs::Job;
 use super::preview::draw_preview_centered;
 use super::util::{action_description, git_error_text, status_glyph};
 use super::{GIT_COMMIT_H, GIT_REFRESH_INTERVAL, GIT_STATUS_ROW_H, HEADER_H};
@@ -160,9 +160,9 @@ pub(super) struct GitState {
     /// Erro da última ação (stage/unstage/commit).
     pub(super) action_error: Option<String>,
     /// Consulta em andamento.
-    pub(super) receiver: Option<Receiver<(PathBuf, GitRefresh)>>,
+    pub(super) status_job: Job<(PathBuf, GitRefresh)>,
     /// Mutação Git em andamento (no máximo uma por vez).
-    pub(super) action_receiver: Option<Receiver<GitActionResult>>,
+    pub(super) action_job: Job<GitActionResult>,
     /// Commits carregados para a aba Log.
     pub(super) log: Vec<CommitInfo>,
     /// Grafo ASCII correspondente a `log`.
@@ -172,7 +172,7 @@ pub(super) struct GitState {
     /// Erro ao carregar o log.
     pub(super) log_error: Option<String>,
     /// Requisição de log em andamento.
-    pub(super) log_receiver: Option<Receiver<LogRefresh>>,
+    pub(super) log_job: Job<LogRefresh>,
     /// Linhas de blame carregadas.
     pub(super) blame: Vec<BlameLine>,
     /// Arquivo dos dados de blame atuais (ou da requisição em voo).
@@ -180,7 +180,7 @@ pub(super) struct GitState {
     /// Erro ao carregar o blame.
     pub(super) blame_error: Option<String>,
     /// Requisição de blame em andamento.
-    pub(super) blame_receiver: Option<Receiver<BlameRefresh>>,
+    pub(super) blame_job: Job<BlameRefresh>,
     /// O blame atingiu o limite de linhas.
     pub(super) blame_truncated: bool,
     /// Branches carregadas para a aba Branches.
@@ -190,7 +190,7 @@ pub(super) struct GitState {
     /// Erro ao carregar as branches.
     pub(super) branches_error: Option<String>,
     /// Requisição de branches em andamento.
-    pub(super) branches_receiver: Option<Receiver<BranchesRefresh>>,
+    pub(super) branches_job: Job<BranchesRefresh>,
     /// Stashes carregados para a aba Stashes.
     pub(super) stashes: Vec<StashInfo>,
     /// Diretório dos dados de stashes atuais (ou da requisição em voo).
@@ -198,7 +198,7 @@ pub(super) struct GitState {
     /// Erro ao carregar os stashes.
     pub(super) stashes_error: Option<String>,
     /// Requisição de stashes em andamento.
-    pub(super) stashes_receiver: Option<Receiver<StashesRefresh>>,
+    pub(super) stashes_job: Job<StashesRefresh>,
     /// Diálogo de criação de branch.
     pub(super) branch_dialog: Option<BranchDialog>,
     /// Diálogo de stash push.
@@ -321,11 +321,10 @@ impl AranduApp {
         }
         let dir = self.git_target_dir();
         if force {
-            self.git.log_receiver = None;
             self.git.log_dir = None;
             self.git.log_error = None;
         }
-        if self.git.log_receiver.is_some() {
+        if self.git.log_job.is_running() {
             return;
         }
         if !force && self.git.log_dir.as_deref() == Some(dir.as_path()) {
@@ -333,18 +332,16 @@ impl AranduApp {
         }
 
         // `log_dir` só é marcado quando o pump aplica o resultado; enquanto
-        // a consulta está em voo, `log_receiver.is_some()` evita duplicatas
+        // a consulta está em voo, `log_job.is_running()` evita duplicatas
         // e um resultado descartado pode ser pedido de novo ao voltar.
-        let (sender, receiver) = mpsc::channel();
-        self.git.log_receiver = Some(receiver);
-        std::thread::spawn(move || {
+        self.git.log_job.spawn(move || {
             let result = match Repo::discover(&dir) {
                 None => Err(git_error_text(&GitError::NotARepository)),
                 Some(repo) => repo
                     .log(DEFAULT_LOG_LIMIT)
                     .map_err(|error| git_error_text(&error)),
             };
-            let _ = sender.send((dir, result));
+            (dir, result)
         });
     }
 
@@ -354,7 +351,7 @@ impl AranduApp {
             return;
         }
         let Some(path) = self.git_blame_target() else {
-            if self.git.blame_receiver.is_none() {
+            if !self.git.blame_job.is_running() {
                 self.git.blame.clear();
                 self.git.blame_path = None;
                 self.git.blame_error = None;
@@ -364,11 +361,10 @@ impl AranduApp {
         };
         let dir = self.git_target_dir();
         if force {
-            self.git.blame_receiver = None;
             self.git.blame_path = None;
             self.git.blame_error = None;
         }
-        if self.git.blame_receiver.is_some() {
+        if self.git.blame_job.is_running() {
             return;
         }
         if !force && self.git.blame_path.as_deref() == Some(path.as_path()) {
@@ -376,16 +372,14 @@ impl AranduApp {
         }
 
         // `blame_path` só é marcado na aplicação do resultado (ver log).
-        let (sender, receiver) = mpsc::channel();
-        self.git.blame_receiver = Some(receiver);
-        std::thread::spawn(move || {
+        self.git.blame_job.spawn(move || {
             let result = match Repo::discover(&dir) {
                 None => Err(git_error_text(&GitError::NotARepository)),
                 Some(repo) => repo
                     .blame_file(&path, DEFAULT_BLAME_LINES)
                     .map_err(|error| git_error_text(&error)),
             };
-            let _ = sender.send((path, result));
+            (path, result)
         });
     }
 
@@ -396,11 +390,10 @@ impl AranduApp {
         }
         let dir = self.git_target_dir();
         if force {
-            self.git.branches_receiver = None;
             self.git.branches_dir = None;
             self.git.branches_error = None;
         }
-        if self.git.branches_receiver.is_some() {
+        if self.git.branches_job.is_running() {
             return;
         }
         if !force && self.git.branches_dir.as_deref() == Some(dir.as_path()) {
@@ -408,14 +401,12 @@ impl AranduApp {
         }
 
         // `branches_dir` só é marcado na aplicação do resultado (ver log).
-        let (sender, receiver) = mpsc::channel();
-        self.git.branches_receiver = Some(receiver);
-        std::thread::spawn(move || {
+        self.git.branches_job.spawn(move || {
             let result = match Repo::discover(&dir) {
                 None => Err(git_error_text(&GitError::NotARepository)),
                 Some(repo) => repo.branches().map_err(|error| git_error_text(&error)),
             };
-            let _ = sender.send((dir, result));
+            (dir, result)
         });
     }
 
@@ -426,11 +417,10 @@ impl AranduApp {
         }
         let dir = self.git_target_dir();
         if force {
-            self.git.stashes_receiver = None;
             self.git.stashes_dir = None;
             self.git.stashes_error = None;
         }
-        if self.git.stashes_receiver.is_some() {
+        if self.git.stashes_job.is_running() {
             return;
         }
         if !force && self.git.stashes_dir.as_deref() == Some(dir.as_path()) {
@@ -438,14 +428,12 @@ impl AranduApp {
         }
 
         // `stashes_dir` só é marcado na aplicação do resultado (ver log).
-        let (sender, receiver) = mpsc::channel();
-        self.git.stashes_receiver = Some(receiver);
-        std::thread::spawn(move || {
+        self.git.stashes_job.spawn(move || {
             let result = match Repo::discover(&dir) {
                 None => Err(git_error_text(&GitError::NotARepository)),
                 Some(repo) => repo.stashes().map_err(|error| git_error_text(&error)),
             };
-            let _ = sender.send((dir, result));
+            (dir, result)
         });
     }
 
@@ -463,9 +451,9 @@ impl AranduApp {
         self.request_git_stashes(force);
         let dir = self.git_target_dir();
         if force {
-            // A thread antiga termina sozinha; o `send` falha no canal órfão.
-            self.git.receiver = None;
-        } else if self.git.receiver.is_some() {
+            // O spawn abaixo substitui o job anterior; a thread antiga
+            // termina sozinha ao falhar o envio no canal órfão.
+        } else if self.git.status_job.is_running() {
             return;
         }
 
@@ -479,11 +467,9 @@ impl AranduApp {
         }
 
         // `requested_dir`/`last_loaded` só são marcados quando o pump aplica
-        // o resultado; em voo, `receiver.is_some()` evita duplicatas e um
-        // resultado descartado pode ser pedido de novo ao voltar ao diretório.
-        let (sender, receiver) = mpsc::channel();
-        self.git.receiver = Some(receiver);
-        std::thread::spawn(move || {
+        // o resultado; em voo, `status_job.is_running()` evita duplicatas e
+        // um resultado descartado pode ser pedido de novo ao voltar.
+        self.git.status_job.spawn(move || {
             let refresh = match Repo::discover(&dir) {
                 None => GitRefresh::NotRepository,
                 Some(repo) => match repo.status() {
@@ -494,7 +480,7 @@ impl AranduApp {
                     Err(error) => GitRefresh::Failed(error.to_string()),
                 },
             };
-            let _ = sender.send((dir, refresh));
+            (dir, refresh)
         });
     }
 
@@ -505,19 +491,9 @@ impl AranduApp {
         self.pump_git_blame();
         self.pump_git_branches();
         self.pump_git_stashes();
-        let Some(receiver) = self.git.receiver.as_ref() else {
+        let Some((dir, refresh)) = self.git.status_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.git.receiver = None;
-                return;
-            }
-        };
-        self.git.receiver = None;
-        let (dir, refresh) = result;
         // Descarta resultados de um diretório que não é mais o alvo.
         if self.git_target_dir() != dir {
             return;
@@ -549,19 +525,9 @@ impl AranduApp {
 
     /// Drena o resultado do log em background.
     pub(super) fn pump_git_log(&mut self) {
-        let Some(receiver) = self.git.log_receiver.as_ref() else {
+        let Some((dir, result)) = self.git.log_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.git.log_receiver = None;
-                return;
-            }
-        };
-        self.git.log_receiver = None;
-        let (dir, result) = result;
         if self.git_target_dir() != dir {
             return;
         }
@@ -583,19 +549,9 @@ impl AranduApp {
 
     /// Drena o resultado do blame em background.
     pub(super) fn pump_git_blame(&mut self) {
-        let Some(receiver) = self.git.blame_receiver.as_ref() else {
+        let Some((path, result)) = self.git.blame_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.git.blame_receiver = None;
-                return;
-            }
-        };
-        self.git.blame_receiver = None;
-        let (path, result) = result;
         // Descarta resultados de um arquivo que já não está focado.
         if self.git_blame_target().as_deref() != Some(path.as_path()) {
             return;
@@ -617,19 +573,9 @@ impl AranduApp {
 
     /// Drena o resultado da consulta de branches em background.
     pub(super) fn pump_git_branches(&mut self) {
-        let Some(receiver) = self.git.branches_receiver.as_ref() else {
+        let Some((dir, result)) = self.git.branches_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.git.branches_receiver = None;
-                return;
-            }
-        };
-        self.git.branches_receiver = None;
-        let (dir, result) = result;
         if self.git_target_dir() != dir {
             return;
         }
@@ -649,19 +595,9 @@ impl AranduApp {
 
     /// Drena o resultado da consulta de stashes em background.
     pub(super) fn pump_git_stashes(&mut self) {
-        let Some(receiver) = self.git.stashes_receiver.as_ref() else {
+        let Some((dir, result)) = self.git.stashes_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.git.stashes_receiver = None;
-                return;
-            }
-        };
-        self.git.stashes_receiver = None;
-        let (dir, result) = result;
         if self.git_target_dir() != dir {
             return;
         }
@@ -707,15 +643,13 @@ impl AranduApp {
     /// tentativas são ignoradas enquanto houver uma pendente. Retorna
     /// `true` se o trabalho foi enfileirado.
     pub(super) fn spawn_git_action(&mut self, action: GitAction) -> bool {
-        if self.git.action_receiver.is_some() {
+        if self.git.action_job.is_running() {
             return false;
         }
         let dir = self.git_target_dir();
-        let (sender, receiver) = mpsc::channel();
-        self.git.action_receiver = Some(receiver);
-        std::thread::spawn(move || {
+        self.git.action_job.spawn(move || {
             let result = run_git_action(&dir, &action);
-            let _ = sender.send((dir, action, result));
+            (dir, action, result)
         });
         true
     }
@@ -726,19 +660,9 @@ impl AranduApp {
     /// mudou enquanto a mutação rodava, o resultado ainda é reportado, mas
     /// o refresh olha o diretório atual (leituras descartam o obsoleto).
     pub(super) fn pump_git_action(&mut self) {
-        let Some(receiver) = self.git.action_receiver.as_ref() else {
+        let Some((dir, action, outcome)) = self.git.action_job.poll() else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.git.action_receiver = None;
-                return;
-            }
-        };
-        self.git.action_receiver = None;
-        let (dir, action, outcome) = result;
         let dir_unchanged = self.git_target_dir() == dir;
         match outcome {
             Ok(()) => match &action {
@@ -1058,7 +982,7 @@ impl AranduApp {
 
                 let enabled = has_staged
                     && !self.git.commit_message.trim().is_empty()
-                    && self.git.action_receiver.is_none();
+                    && !self.git.action_job.is_running();
                 let button =
                     ui.add_enabled(enabled, egui::Button::new(rust_i18n::t!("git_commit")));
                 if button.clicked() {
@@ -1091,7 +1015,7 @@ impl AranduApp {
             return;
         }
         if self.git.log.is_empty() {
-            let message = if self.git.log_receiver.is_some() {
+            let message = if self.git.log_job.is_running() {
                 rust_i18n::t!("git_loading")
             } else {
                 rust_i18n::t!("git_log_empty")
@@ -1157,7 +1081,7 @@ impl AranduApp {
             return;
         }
         if self.git.branches.is_empty() {
-            let message = if self.git.branches_receiver.is_some() {
+            let message = if self.git.branches_job.is_running() {
                 rust_i18n::t!("git_loading")
             } else {
                 rust_i18n::t!("git_branches_empty")
@@ -1220,7 +1144,7 @@ impl AranduApp {
             return;
         }
         if self.git.stashes.is_empty() {
-            let message = if self.git.stashes_receiver.is_some() {
+            let message = if self.git.stashes_job.is_running() {
                 rust_i18n::t!("git_loading")
             } else {
                 rust_i18n::t!("git_stashes_empty")
@@ -1281,7 +1205,7 @@ impl AranduApp {
             return;
         }
         if self.git.blame.is_empty() {
-            let message = if self.git.blame_receiver.is_some() {
+            let message = if self.git.blame_job.is_running() {
                 rust_i18n::t!("git_loading")
             } else {
                 rust_i18n::t!("git_blame_empty")

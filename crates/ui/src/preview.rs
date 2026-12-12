@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -29,6 +28,7 @@ use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
+use super::jobs::Job;
 use super::util::{action_description, format_modified, parse_csv_row, with_alpha};
 use super::{
     CSV_CELL_W, CSV_MAX_ROWS, CSV_ROW_H, HEADER_H, HEX_ROW_BYTES, MAX_HIGHLIGHT_LINES,
@@ -199,8 +199,8 @@ pub(super) struct PreviewState {
     pub(super) cache: PreviewCache,
     /// Chave cuja leitura está em andamento.
     pub(super) pending: Option<PreviewKey>,
-    /// Canal da leitura em background (uma por vez).
-    pub(super) receiver: Option<Receiver<PreviewJobMessage>>,
+    /// Leitura em background em andamento (uma por vez).
+    pub(super) load_job: Job<PreviewJobMessage>,
     /// Sinaliza à thread anterior que a requisição foi substituída.
     pub(super) cancel: Arc<AtomicBool>,
     /// Geração da requisição atual (incrementa a cada nova leitura).
@@ -298,20 +298,13 @@ pub(super) fn plain_text_job(text: &str, format: TextFormat) -> egui::text::Layo
 impl super::AranduApp {
     /// Drena o resultado da leitura de preview em background.
     pub(super) fn pump_preview(&mut self) {
-        let received = self
-            .preview
-            .receiver
-            .as_ref()
-            .and_then(|receiver| receiver.try_recv().ok());
-        let Some((generation, key, result)) = received else {
+        let Some((generation, key, result)) = self.preview.load_job.poll() else {
             return;
         };
         // Resposta de uma requisição já substituída: descarta.
         if generation != self.preview.generation {
-            self.preview.receiver = None;
             return;
         }
-        self.preview.receiver = None;
         if self.preview.pending.as_ref() == Some(&key) {
             self.preview.pending = None;
         }
@@ -355,8 +348,6 @@ impl super::AranduApp {
         self.preview.generation = self.preview.generation.wrapping_add(1);
         let generation = self.preview.generation;
 
-        let (sender, receiver) = mpsc::channel();
-        self.preview.receiver = Some(receiver);
         self.preview.pending = Some(key.clone());
 
         let request = PreviewRequest {
@@ -364,7 +355,9 @@ impl super::AranduApp {
             size_hint: entry.size,
         };
         // Preview é leitura pura: não passa pela fila de operações.
-        std::thread::spawn(move || {
+        // O job substitui o anterior: a thread cancelada termina sozinha
+        // quando o envio falha no canal descartado.
+        self.preview.load_job.spawn_streaming(move |sender| {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }

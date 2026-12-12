@@ -6,8 +6,8 @@
 //! aqui fica só o desenho dos modais. Os 11 campos `Option` de diálogo em
 //! `AranduApp` ainda não foram unificados num enum único (fatia seguinte).
 
+use super::jobs::Job;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
 
 use arandu_core::archive;
 use arandu_core::ops::{Op, OpKind};
@@ -56,7 +56,7 @@ pub(super) struct ChecksumsDialog {
     pub(super) paths: Vec<PathBuf>,
     /// Resultado por arquivo, na mesma ordem de `paths`.
     pub(super) results: Vec<Option<Result<FileHashes, String>>>,
-    pub(super) receiver: Option<Receiver<(usize, Result<FileHashes, String>)>>,
+    pub(super) job: Job<(usize, Result<FileHashes, String>)>,
 }
 
 /// Diálogo de renomeação em lote (F7).
@@ -85,7 +85,7 @@ pub(super) struct BatchRenameOutcome {
 
 /// Renomeação em lote em andamento.
 pub(super) struct BatchRenameJob {
-    pub(super) receiver: Receiver<(BatchRenameOutcome, Vec<PathBuf>)>,
+    pub(super) job: Job<(BatchRenameOutcome, Vec<PathBuf>)>,
 }
 
 /// Diálogo de compressão (F8).

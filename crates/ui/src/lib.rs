@@ -3548,8 +3548,15 @@ mod tests {
             .build_ui_state(|ui, app: &mut AranduApp| app.show(ui), app);
         harness.run();
         harness.key_press(egui::Key::Enter);
-        harness.run();
-
+        // Polling em vez de um único frame: runners lentos (Windows) nem
+        // sempre aplicam o Enter no primeiro frame do harness.
+        for _ in 0..50 {
+            harness.run();
+            if harness.state().left.cwd == dir.path().join("fixture-dir") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(harness.state().left.cwd, dir.path().join("fixture-dir"));
     }
 

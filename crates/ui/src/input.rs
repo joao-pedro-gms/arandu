@@ -232,17 +232,17 @@ impl AranduApp {
                 }
                 match self.git.tab {
                     GitTab::Status => {
-                        let rows = self.git_rows();
-                        if !rows.is_empty() {
+                        let row_count = self.git_rows().len();
+                        if row_count > 0 {
                             if up {
                                 self.git.focus = self.git.focus.saturating_sub(1);
                             }
                             if down {
-                                self.git.focus = (self.git.focus + 1).min(rows.len() - 1);
+                                self.git.focus = (self.git.focus + 1).min(row_count - 1);
                             }
                             if enter {
-                                let (staged, path) =
-                                    rows[self.git.focus.min(rows.len() - 1)].clone();
+                                let focus = self.git.focus.min(row_count - 1);
+                                let (staged, path) = self.git_rows()[focus].clone();
                                 self.git_toggle(path, !staged);
                             }
                             git_navigated = up || down || enter;

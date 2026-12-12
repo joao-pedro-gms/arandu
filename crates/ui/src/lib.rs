@@ -32,7 +32,7 @@ mod util;
 use git_panel::GitAction;
 #[cfg(test)]
 use git_panel::GitConfirm;
-use git_panel::GitState;
+use git_panel::{GitState, GitTab};
 use jobs::Job;
 
 use preview::PreviewState;
@@ -46,9 +46,11 @@ use util::{
     accent_color, archive_notice, archive_stem, build_open_invocations, home_directory, with_alpha,
 };
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -394,6 +396,55 @@ pub struct AranduApp {
     /// Quantas vezes o mapa de tags foi recalculado (testes de cache).
     #[cfg(test)]
     tag_cache_computations: usize,
+    /// Cache dos hints padrão da status bar (keymap é imutável após o load).
+    default_hints_cache: OnceLock<String>,
+    /// Cache do `status_hints` por assinatura `(ramo_git, aba)`.
+    status_hints_cache: RefCell<Option<(bool, GitTab, String)>>,
+}
+
+/// Mapa caminho->tags de um painel, com cache por geração.
+///
+/// Devolve referência ao mapa cacheado (sem clonar por frame); o cache só é
+/// reconstruído quando as gerações de entradas/tags mudam. `computations`
+/// (só em testes) conta reconstruções.
+fn tag_map_for_panel<'a>(
+    panel: &PanelState,
+    cache: &'a mut Option<TagCache>,
+    tags: &TagsStore,
+    tags_generation: u64,
+    computations: Option<&mut usize>,
+) -> &'a HashMap<String, Vec<String>> {
+    let entries_generation = panel.entries_generation;
+    let hit = matches!(
+        cache.as_ref(),
+        Some(cached)
+            if cached.entries_generation == entries_generation
+                && cached.tags_generation == tags_generation
+    );
+    if !hit {
+        let mut map = HashMap::new();
+        for entry in &panel.entries {
+            let entry_tags = tags.tags_of(&entry.path);
+            if !entry_tags.is_empty() {
+                map.insert(entry.path.to_string_lossy().into_owned(), entry_tags);
+            }
+        }
+        *cache = Some(TagCache {
+            entries_generation,
+            tags_generation,
+            map,
+        });
+        if let Some(counter) = computations {
+            *counter += 1;
+        }
+    }
+    match cache.as_ref() {
+        Some(cached) => &cached.map,
+        None => {
+            static EMPTY: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+            EMPTY.get_or_init(HashMap::new)
+        }
+    }
 }
 
 impl AranduApp {
@@ -521,6 +572,8 @@ impl AranduApp {
             injected_ops: false,
             #[cfg(test)]
             tag_cache_computations: 0,
+            default_hints_cache: OnceLock::new(),
+            status_hints_cache: RefCell::new(None),
         }
     }
 
@@ -632,37 +685,19 @@ impl AranduApp {
 
     /// Tags das entradas de um painel, recalculadas só quando as entradas ou
     /// o armazenamento de tags mudam (sem `canonicalize` por frame).
-    fn tag_map_for(&mut self, side: PanelSide) -> HashMap<String, Vec<String>> {
+    #[cfg(test)]
+    fn tag_map_for(&mut self, side: PanelSide) -> &HashMap<String, Vec<String>> {
         let (panel, cache) = match side {
             PanelSide::Left => (&self.left, &mut self.tag_cache_left),
             PanelSide::Right => (&self.right, &mut self.tag_cache_right),
         };
-        let entries_generation = panel.entries_generation;
-        let tags_generation = self.tags_generation;
-        if let Some(cache) = cache.as_ref()
-            && cache.entries_generation == entries_generation
-            && cache.tags_generation == tags_generation
-        {
-            return cache.map.clone();
-        }
-
-        let mut map = HashMap::new();
-        for entry in &panel.entries {
-            let tags = self.tags.tags_of(&entry.path);
-            if !tags.is_empty() {
-                map.insert(entry.path.to_string_lossy().into_owned(), tags);
-            }
-        }
-        *cache = Some(TagCache {
-            entries_generation,
-            tags_generation,
-            map: map.clone(),
-        });
-        #[cfg(test)]
-        {
-            self.tag_cache_computations += 1;
-        }
-        map
+        tag_map_for_panel(
+            panel,
+            cache,
+            &self.tags,
+            self.tags_generation,
+            Some(&mut self.tag_cache_computations),
+        )
     }
 
     /// Invalida os caches de tags após uma edição.
@@ -1757,27 +1792,42 @@ impl AranduApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
 
-        let left_tags = self.tag_map_for(PanelSide::Left);
-        let right_tags = self.tag_map_for(PanelSide::Right);
-
-        let left_interacted = draw_panel(
-            ui,
-            left_rect,
-            &mut self.left,
-            PanelSide::Left,
-            self.active == PanelSide::Left,
-            accent,
-            &left_tags,
-        );
-        let right_interacted = draw_panel(
-            ui,
-            right_rect,
-            &mut self.right,
-            PanelSide::Right,
-            self.active == PanelSide::Right,
-            accent,
-            &right_tags,
-        );
+        let left_interacted = {
+            let left_tags = tag_map_for_panel(
+                &self.left,
+                &mut self.tag_cache_left,
+                &self.tags,
+                self.tags_generation,
+                None,
+            );
+            draw_panel(
+                ui,
+                left_rect,
+                &mut self.left,
+                PanelSide::Left,
+                self.active == PanelSide::Left,
+                accent,
+                left_tags,
+            )
+        };
+        let right_interacted = {
+            let right_tags = tag_map_for_panel(
+                &self.right,
+                &mut self.tag_cache_right,
+                &self.tags,
+                self.tags_generation,
+                None,
+            );
+            draw_panel(
+                ui,
+                right_rect,
+                &mut self.right,
+                PanelSide::Right,
+                self.active == PanelSide::Right,
+                accent,
+                right_tags,
+            )
+        };
 
         if left_interacted {
             self.active = PanelSide::Left;

@@ -259,8 +259,20 @@ impl AranduApp {
     /// painel Git focado (ações da aba), modal aberto (hints padrão) ou as
     /// ações principais do painel de arquivos.
     pub(super) fn status_hints(&self) -> String {
-        if !self.modal_open() && self.git.visible && self.git.focused {
-            return match self.git.tab {
+        let git_branch = !self.modal_open() && self.git.visible && self.git.focused;
+        let tab = if git_branch {
+            self.git.tab
+        } else {
+            GitTab::Status
+        };
+        if let Some((cached_branch, cached_tab, cached)) = self.status_hints_cache.borrow().as_ref()
+            && *cached_branch == git_branch
+            && *cached_tab == tab
+        {
+            return cached.clone();
+        }
+        let text = if git_branch {
+            match self.git.tab {
                 GitTab::Branches => rust_i18n::t!("git_branches_hint").to_string(),
                 GitTab::Stashes => rust_i18n::t!("git_stashes_hint").to_string(),
                 _ => self
@@ -272,23 +284,31 @@ impl AranduApp {
                         format!("{binding} {}", action_description(Action::ToggleGitPanel))
                     })
                     .unwrap_or_else(|| action_description(Action::ToggleGitPanel).to_owned()),
-            };
-        }
-        self.default_status_hints()
+            }
+        } else {
+            self.default_status_hints()
+        };
+        *self.status_hints_cache.borrow_mut() = Some((git_branch, tab, text.clone()));
+        text
     }
 
     /// Hints das ações principais, gerados do keymap efetivo:
     /// `F3 Preview · F5 Copy · ...`. Ações sem binding (ex.: `move` no preset
     /// vim) são omitidas.
     pub(super) fn default_status_hints(&self) -> String {
-        STATUS_HINTS
-            .iter()
-            .filter_map(|action| {
-                let binding = self.keymap.effective(*action).into_iter().next()?;
-                Some(format!("{binding} {}", action_description(*action)))
+        // O keymap não muda após o load: monta uma vez e clona o cache.
+        self.default_hints_cache
+            .get_or_init(|| {
+                STATUS_HINTS
+                    .iter()
+                    .filter_map(|action| {
+                        let binding = self.keymap.effective(*action).into_iter().next()?;
+                        Some(format!("{binding} {}", action_description(*action)))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
             })
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .clone()
     }
 
     /// Cheatsheet de atalhos sobre o conteúdo (F1).

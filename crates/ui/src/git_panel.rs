@@ -219,12 +219,15 @@ pub(super) struct GitState {
     pub(super) last_loaded: Option<Instant>,
     /// Linhas achatadas do status (recomputadas só quando o status muda).
     pub(super) status_rows: Vec<GitStatusRow>,
+    /// Cache de `git_rows` (invalidado quando o status muda).
+    pub(super) rows_cache: Option<Vec<(bool, PathBuf)>>,
 }
 
 impl GitState {
     /// Substitui o status e reconstrói a lista achatada uma única vez.
     pub(super) fn set_status(&mut self, status: Option<GitStatus>) {
         self.status = status;
+        self.rows_cache = None;
         self.rebuild_status_rows();
     }
 
@@ -616,27 +619,37 @@ impl AranduApp {
     }
 
     /// Linhas do painel Git na ordem exibida: `(staged?, caminho absoluto)`.
-    pub(super) fn git_rows(&self) -> Vec<(bool, PathBuf)> {
-        let (Some(status), Some(root)) = (&self.git.status, &self.git.root) else {
-            return Vec::new();
-        };
-        status
-            .staged
-            .iter()
-            .map(|entry| (true, root.join(&entry.path)))
-            .chain(
-                status
-                    .modified
+    pub(super) fn git_rows(&mut self) -> &Vec<(bool, PathBuf)> {
+        if self.git.rows_cache.is_none() {
+            let rows = match (&self.git.status, &self.git.root) {
+                (Some(status), Some(root)) => status
+                    .staged
                     .iter()
-                    .map(|entry| (false, root.join(&entry.path))),
-            )
-            .chain(
-                status
-                    .untracked
-                    .iter()
-                    .map(|entry| (false, root.join(&entry.path))),
-            )
-            .collect()
+                    .map(|entry| (true, root.join(&entry.path)))
+                    .chain(
+                        status
+                            .modified
+                            .iter()
+                            .map(|entry| (false, root.join(&entry.path))),
+                    )
+                    .chain(
+                        status
+                            .untracked
+                            .iter()
+                            .map(|entry| (false, root.join(&entry.path))),
+                    )
+                    .collect(),
+                _ => Vec::new(),
+            };
+            self.git.rows_cache = Some(rows);
+        }
+        match self.git.rows_cache.as_ref() {
+            Some(rows) => rows,
+            None => {
+                static EMPTY: Vec<(bool, PathBuf)> = Vec::new();
+                &EMPTY
+            }
+        }
     }
 
     /// Dispara uma mutação Git em background. No máximo uma em voo: novas

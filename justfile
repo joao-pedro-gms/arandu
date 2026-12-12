@@ -34,14 +34,14 @@ screenshot:
 # Testa o feature powerset do workspace.
 test-all:
     # Requer cargo-hack: cargo install cargo-hack --locked
-    cargo hack test --locked --workspace --feature-powerset --exclude-features screenshot-tests
+    cargo hack test --workspace --feature-powerset --exclude-features screenshot-tests
 
 # Checa o MSRV (derivado de [workspace.package].rust-version) em todos os alvos.
 msrv:
     # Requer a toolchain 1.95 e o cargo-hack:
     #   rustup toolchain install 1.95 && cargo install cargo-hack --locked
     version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
-    cargo +"$version" hack check --locked --workspace --all-targets --rust-version
+    cargo +"$version" hack check --workspace --all-targets --rust-version
 
 # Build de debug do workspace.
 build:

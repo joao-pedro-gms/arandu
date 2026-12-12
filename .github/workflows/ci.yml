@@ -143,7 +143,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo hack check
-        run: cargo hack check --locked --workspace --feature-powerset --no-dev-deps
+        # Sem --locked aqui: o cargo-hack reescreve manifestos (--no-dev-deps)
+        # e o lock precisa acompanhar; o workspace do job é descartável.
+        run: cargo hack check --workspace --feature-powerset --no-dev-deps
 
   screenshot:
     # Renderização headless via wgpu + lavapipe (Vulkan por software).

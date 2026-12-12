@@ -65,7 +65,8 @@ pub(super) enum PreviewEntry {
     ReadyText {
         content: Arc<PreviewContent>,
         dark: bool,
-        job: Arc<egui::text::LayoutJob>,
+        /// Um `LayoutJob` por linha (renderização virtualizada).
+        job: Arc<Vec<egui::text::LayoutJob>>,
     },
     /// CSV já parseado (cabeçalho + linhas limitadas).
     ReadyCsv {
@@ -165,7 +166,7 @@ pub(super) fn prepare_preview(
         PreviewContent::Text {
             text, syntax_name, ..
         } => {
-            let job = build_text_job(text, syntax_name.as_deref(), dark, text_color);
+            let job = build_text_jobs(text, syntax_name.as_deref(), dark, text_color);
             PreviewEntry::ReadyText {
                 content: Arc::new(content),
                 dark,
@@ -173,7 +174,7 @@ pub(super) fn prepare_preview(
             }
         }
         PreviewContent::Json { text, .. } => {
-            let job = build_text_job(text, Some("json"), dark, text_color);
+            let job = build_text_jobs(text, Some("json"), dark, text_color);
             PreviewEntry::ReadyText {
                 content: Arc::new(content),
                 dark,
@@ -209,7 +210,7 @@ pub(super) struct PreviewState {
     /// Geração da requisição atual (incrementa a cada nova leitura).
     pub(super) generation: u64,
     /// Job de highlight do preview de texto atual.
-    pub(super) job: Option<(PreviewKey, bool, Arc<egui::text::LayoutJob>)>,
+    pub(super) job: Option<(PreviewKey, bool, Arc<Vec<egui::text::LayoutJob>>)>,
     /// Texturas de imagem/PDF dos previews recentes (LRU pequeno;
     /// evita realocar a GPU ao voltar a um arquivo já exibido).
     pub(super) textures: Vec<(PreviewKey, egui::TextureHandle)>,
@@ -234,12 +235,17 @@ pub(super) fn theme_set() -> &'static ThemeSet {
 /// Constrói o `LayoutJob` com syntax highlight (ou monospace puro).
 ///
 /// Limitado a [`MAX_HIGHLIGHT_LINES`] para manter o frame barato.
-pub(super) fn build_text_job(
+/// Constrói um `LayoutJob` por linha (highlight ou monospace puro), para o
+/// preview de texto ser virtualizado por linhas visíveis em vez de montar/
+/// medir um job único com o arquivo inteiro a cada frame.
+///
+/// Limitado a [`MAX_HIGHLIGHT_LINES`] para manter o frame barato.
+pub(super) fn build_text_jobs(
     text: &str,
     syntax_name: Option<&str>,
     dark: bool,
     text_color: Color32,
-) -> egui::text::LayoutJob {
+) -> Vec<egui::text::LayoutJob> {
     let base = TextFormat {
         font_id: FontId::monospace(12.0),
         color: text_color,
@@ -249,7 +255,7 @@ pub(super) fn build_text_job(
     let syntaxes = syntax_set();
     let syntax = syntax_name.and_then(|name| syntaxes.find_syntax_by_extension(name));
     let Some(syntax) = syntax else {
-        return plain_text_job(text, base);
+        return plain_text_jobs(text, base);
     };
 
     let themes = theme_set();
@@ -259,12 +265,13 @@ pub(super) fn build_text_job(
         "InspiredGitHub"
     };
     let Some(theme) = themes.themes.get(theme_name) else {
-        return plain_text_job(text, base);
+        return plain_text_jobs(text, base);
     };
 
-    let mut job = egui::text::LayoutJob::default();
+    let mut jobs = Vec::new();
     let mut highlighter = HighlightLines::new(syntax, theme);
     for line in LinesWithEndings::from(text).take(MAX_HIGHLIGHT_LINES) {
+        let mut job = egui::text::LayoutJob::default();
         match highlighter.highlight_line(line, syntaxes) {
             Ok(ranges) => {
                 for (style, piece) in ranges {
@@ -286,17 +293,21 @@ pub(super) fn build_text_job(
             }
             Err(_) => job.append(line, 0.0, base.clone()),
         }
+        jobs.push(job);
     }
-    job
+    jobs
 }
 
-pub(super) fn plain_text_job(text: &str, format: TextFormat) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    for line in text.lines().take(MAX_HIGHLIGHT_LINES) {
-        job.append(line, 0.0, format.clone());
-        job.append("\n", 0.0, format.clone());
-    }
-    job
+fn plain_text_jobs(text: &str, format: TextFormat) -> Vec<egui::text::LayoutJob> {
+    text.lines()
+        .take(MAX_HIGHLIGHT_LINES)
+        .map(|line| {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(line, 0.0, format.clone());
+            job.append("\n", 0.0, format.clone());
+            job
+        })
+        .collect()
 }
 
 impl super::AranduApp {
@@ -608,7 +619,7 @@ impl super::AranduApp {
         truncated: bool,
         syntax_name: Option<&str>,
         reset_scroll: bool,
-        prebuilt: Option<(bool, &Arc<egui::text::LayoutJob>)>,
+        prebuilt: Option<(bool, &Arc<Vec<egui::text::LayoutJob>>)>,
     ) {
         let dark = ui.visuals().dark_mode;
         let text_color = ui.visuals().text_color();
@@ -623,7 +634,7 @@ impl super::AranduApp {
                     Arc::clone(cached_job)
                 }
                 _ => {
-                    let job = Arc::new(build_text_job(text, syntax_name, dark, text_color));
+                    let job = Arc::new(build_text_jobs(text, syntax_name, dark, text_color));
                     self.preview.job = Some((key.clone(), dark, Arc::clone(&job)));
                     job
                 }
@@ -648,9 +659,14 @@ impl super::AranduApp {
                     .vertical_scroll_offset(0.0)
                     .horizontal_scroll_offset(0.0);
             }
-            area.show(ui, |ui| {
+            // Virtualizado por linhas: só as linhas visíveis são medidas/
+            // montadas por frame (o job inteiro custaria O(n) por frame).
+            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+            area.show_rows(ui, row_h, job.len(), |ui, range| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                ui.add(Label::new(job).selectable(false));
+                for index in range {
+                    ui.add(Label::new(job[index].clone()).selectable(false));
+                }
             });
         });
     }

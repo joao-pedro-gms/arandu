@@ -472,6 +472,9 @@ fn extract_zip(
                         ArchiveError::UnsafeEntry { entry: name },
                     ));
                 }
+                // Fora do unix o bloco acima sempre retorna erro; o
+                // `continue` só existe no unix (evita unreachable nos dois cfg).
+                #[cfg(unix)]
                 continue;
             }
 

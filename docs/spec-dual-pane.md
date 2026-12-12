@@ -1,5 +1,7 @@
 # Spec — Navegação dual pane (etapa `feat/dual-pane-navigation`)
 
+> Status: **implementada** (PR #3) — documento histórico de referência.
+
 Convenções: Total Commander/Krusader (dual pane), Finder/Nautilus (breadcrumb).
 Units: egui points. Fonte default 14pt.
 

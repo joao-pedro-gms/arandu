@@ -5,7 +5,7 @@ O roadmap detalhado com justificativas vive em [SCOPE.md](SCOPE.md). Esta págin
 
 ## Fase 1 — MVP: núcleo do gerenciador de arquivos
 
-- [x] Workspace Cargo com crates `core`, `config`, `ui` (+ `git`/`index` reservados) <!-- PR #1 -->
+- [x] Workspace Cargo com crates `core`, `config`, `ui` (+ `git`/`index` — implementados na fase 2) <!-- PR #1 -->
 - [x] Navegação dual pane (splitter arrastável, foco por painel) <!-- PR #3 -->
 - [x] Modos de visualização: ícones, lista (virtualização com `show_rows`) <!-- PR #3 lista; PR #12 ícones -->
 - [x] Operações: copiar/mover/renomear/deletar com **fila + progresso** <!-- PR #4 -->
@@ -17,7 +17,7 @@ O roadmap detalhado com justificativas vive em [SCOPE.md](SCOPE.md). Esta págin
 - [x] Screenshot tests com egui_kittest no CI <!-- job `screenshot` com lavapipe -->
 - [x] Ferramentas: compressão (zip/tar), checksums (SHA-256/MD5), rename em lote <!-- PRs #9 e #10; 7z fora: sem crate madura -->
 - [x] justfile (check, test, screenshot, release) + cargo-hack <!-- job `features` (powerset) -->
-- [x] CI verde: fmt, clippy `-D warnings`, testes (Ubuntu + Windows) + job MSRV (N-2) + cargo-deny <!-- PR #1 -->
+- [x] CI verde: fmt, clippy `-D warnings`, testes (Ubuntu + Windows + macOS; Fedora/Arch em container) + job MSRV (N-2) + cargo-deny <!-- PR #1 -->
 
 ## Fase 2 — Diferenciais
 

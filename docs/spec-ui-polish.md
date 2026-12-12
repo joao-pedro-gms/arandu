@@ -1,5 +1,7 @@
 # Spec de polimento de UI — Arandu
 
+> Status: **implementada** (PR #19) — documento histórico de referência.
+
 Prioridades: P0 = quebra usabilidade, P1 = polimento visual claro, P2 = nice-to-have.
 Restrições duras: nunca cor hex hardcoded (sempre `ui.visuals()`), não alterar atalhos/comportamentos, manter testes verdes, regenerar snapshots se a UI mudar legitimamente.
 

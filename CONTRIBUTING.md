@@ -1,7 +1,6 @@
 # Contribuindo com o Arandu
 
-Obrigado pelo interesse! O projeto está em fase inicial de definição, então
-contribuições de discussão valem tanto quanto código.
+Obrigado pelo interesse! O projeto está na v0.1.0, com as fases 1–3 do roadmap entregues; contribuições de discussão valem tanto quanto código.
 
 ## Antes de codar
 
@@ -19,7 +18,7 @@ contribuições de discussão valem tanto quanto código.
 
 ## Padrões de código
 
-- `cargo fmt` e `cargo clippy -- -D warnings` sem avisos
+- `cargo fmt` e `cargo clippy --locked --workspace --all-targets -- -D warnings` sem avisos (espelha o CI; `just check` roda tudo)
 - Erros: `thiserror` em libs, `anyhow` no binário
 - Sem `unsafe` sem justificativa em comentário + issue
 - Mensagens de commit e código em português (documentação) ou inglês (APIs públicas)

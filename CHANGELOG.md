@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do Arandu são documentadas aqui. O formato segue o espírito do [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento é [SemVer](https://semver.org/lang/pt-BR/) em fase 0.x.
 
+## [Unreleased]
+
+Correções e melhorias da auditoria de código de 2026-12-12 (segurança, corretude e CI) serão detalhadas aqui antes da próxima release.
+
 ## [0.1.0] - 2026-11-11
 
 Primeira versão funcional. Todas as fases do roadmap inicial estão completas.

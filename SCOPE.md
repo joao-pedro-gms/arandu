@@ -3,6 +3,8 @@
 > Documento de escopo resultante das sessões de brainstorming.
 > Última atualização: 2026-11-10 (sessão 1 — fundações)
 
+> ⚠️ **Documento histórico.** Este plano foi superado pela v0.1.0 — acompanhe o estado atual em [ROADMAP.md](ROADMAP.md) e [CHANGELOG.md](CHANGELOG.md). Correções ao plano original: macOS **entrou** no escopo (CI em arm64 — ver `docs/GUIA.md`), a distribuição atual são tar.gz/zip no GitHub Releases (AppImage/deb/msi e `cargo install` **não** foram feitos), **redo** e **7z** foram descartados, a indexação usa `walkdir` + fuzzy próprio (sem `notify`/`nucleo`) e `rfd`/`tray-icon` não são usados.
+
 ## Visão
 
 Gerenciador de arquivos desktop em Rust, totalmente customizável (temas + config

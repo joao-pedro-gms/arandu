@@ -18,7 +18,7 @@ completo, quick-open fuzzy, tags, plugins Lua, temas/keymap). Veja
 [CHANGELOG.md](CHANGELOG.md).
 
 **📖 [Guia de como rodar](docs/GUIA.md)** — binários prontos para Linux,
-Windows e macOS, ou compile do código-fonte.
+Windows e macOS (binário arm64, testado apenas em CI), ou compile do código-fonte.
 
 ## Funcionalidades
 
@@ -71,7 +71,7 @@ extrair, e pacotes com caminhos absolutos ou `..` são rejeitados. Veja também
 
 ## Contribuindo
 
-Veja [CONTRIBUTING.md](CONTRIBUTING.md). Issues e PRs são bem-vindos — o
+Veja [CONTRIBUTING.md](CONTRIBUTING.md). Vulnerabilidades de segurança devem ser reportadas conforme [SECURITY.md](SECURITY.md) — nunca por issue pública. Issues e PRs são bem-vindos — o
 [guia](docs/GUIA.md) mostra como compilar e rodar.
 
 ## Licença

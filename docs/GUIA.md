@@ -7,7 +7,7 @@ Duas formas: **baixar o binário pronto** (mais rápido) ou **compilar do códig
 ## Opção 1 — Binário pronto (recomendado)
 
 Baixe o arquivo da sua plataforma em
-[**Releases → v0.1.0**](https://github.com/joao-pedro-gms/arandu/releases/latest).
+[**Releases**](https://github.com/joao-pedro-gms/arandu/releases/latest).
 
 ### Linux
 
@@ -31,11 +31,12 @@ chmod +x arandu
 ### macOS
 
 ```bash
-tar xzf arandu-macos-universal.tar.gz
+tar xzf arandu-macos-arm64.tar.gz
 chmod +x arandu
 ./arandu
 ```
 
+> O binário macOS é **arm64** (Apple Silicon); Macs Intel não são suportados por este artefato.
 > Na primeira execução, o Gatekeeper pode bloquear por não o app não ser
 > assinado. Libere em **Ajustes do Sistema → Privacidade e Segurança →
 > "Abrir mesmo assim"**. O port macOS passa no CI (build + testes), mas ainda

@@ -218,8 +218,20 @@ pub struct PanelState {
     /// Colunas da grade no último frame (usado pela navegação por teclado).
     grid_cols: usize,
 
-    /// Conjunto de itens selecionados (inclui `selected`).
-    multi: BTreeSet<usize>,
+    /// Conjunto de itens selecionados por caminho (inclui `selected`).
+    ///
+    /// Guardar caminhos (e não índices) faz a seleção sobreviver a um
+    /// `reload` que reordene/insera itens: `reload` retém os caminhos que
+    /// ainda existem na nova listagem e recalcula `selected` a partir deles.
+    multi: BTreeSet<PathBuf>,
+    /// Ordem em que os caminhos entraram na seleção (mais recente por último).
+    ///
+    /// É o que define a nova seleção ao desligar (`toggle`) o item atual:
+    /// o item restante mais recentemente selecionado, não o menor índice.
+    selection_history: Vec<PathBuf>,
+    /// Último caminho clicado com Ctrl (ligado ou desligado), para coerência
+    /// entre foco e destaque da seleção.
+    last_toggled_path: Option<PathBuf>,
     /// Erro ao abrir o diretório atual.
     error: Option<CoreError>,
     /// Último offset de scroll conhecido.
@@ -243,6 +255,8 @@ impl PanelState {
             view_mode: ViewMode::default(),
             grid_cols: 1,
             multi: BTreeSet::new(),
+            selection_history: Vec::new(),
+            last_toggled_path: None,
             error: None,
             scroll_offset: 0.0,
             viewport_h: 0.0,
@@ -254,14 +268,54 @@ impl PanelState {
     }
 
     /// Recarrega a listagem do diretório atual.
+    ///
+    /// A seleção por caminho é retida: caminhos que ainda existem na nova
+    /// listagem continuam selecionados (mesmo que o índice tenha mudado) e
+    /// `selected` é recalculado a partir do caminho anteriormente primário
+    /// (ou do restante mais recente no histórico). O foco continua sendo
+    /// apenas grampeado por índice ao tamanho da nova listagem.
     fn reload(&mut self) {
         self.entries_generation = self.entries_generation.wrapping_add(1);
         match list_dir(&self.cwd) {
             Ok(entries) => {
+                let previous_selected = self
+                    .selected
+                    .and_then(|index| self.entries.get(index))
+                    .map(|entry| entry.path.clone());
                 self.entries = entries;
                 self.error = None;
-                self.selected = None;
-                self.multi.clear();
+                let present: BTreeSet<PathBuf> = self
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                self.multi.retain(|path| present.contains(path));
+                self.selection_history
+                    .retain(|path| self.multi.contains(path));
+                if self
+                    .last_toggled_path
+                    .as_ref()
+                    .is_some_and(|path| !present.contains(path))
+                {
+                    self.last_toggled_path = None;
+                }
+                self.selected = previous_selected
+                    .filter(|path| self.multi.contains(path))
+                    .and_then(|path| self.entries.iter().position(|entry| entry.path == path))
+                    .or_else(|| {
+                        self.selection_history
+                            .iter()
+                            .rev()
+                            .find(|path| self.multi.contains(*path))
+                            .and_then(|path| {
+                                self.entries.iter().position(|entry| entry.path == *path)
+                            })
+                    })
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .position(|entry| self.multi.contains(&entry.path))
+                    });
                 if self.focus >= self.entries.len() {
                     self.focus = self.entries.len().saturating_sub(1);
                 }
@@ -272,6 +326,8 @@ impl PanelState {
                 self.error = Some(err);
                 self.selected = None;
                 self.multi.clear();
+                self.selection_history.clear();
+                self.last_toggled_path = None;
                 self.focus = 0;
             }
         }
@@ -310,21 +366,42 @@ impl PanelState {
 
     /// Aplica um clique (com Ctrl = toggle) na linha `index`.
     fn select(&mut self, index: usize, ctrl: bool) {
-        if index >= self.entries.len() {
+        let Some(entry) = self.entries.get(index) else {
             return;
-        }
+        };
+        let path = entry.path.clone();
         if ctrl {
-            if self.multi.remove(&index) {
+            self.last_toggled_path = Some(path.clone());
+            if self.multi.remove(&path) {
+                self.selection_history.retain(|p| p != &path);
                 if self.selected == Some(index) {
-                    self.selected = self.multi.iter().next().copied();
+                    // Item primário desligado: a seleção migra para o item
+                    // restante mais recentemente selecionado (histórico),
+                    // nunca para o menor índice/caminho restante.
+                    self.selected = self
+                        .selection_history
+                        .iter()
+                        .rev()
+                        .find(|p| self.multi.contains(*p))
+                        .and_then(|p| self.entries.iter().position(|entry| entry.path == *p))
+                        .or_else(|| {
+                            self.entries
+                                .iter()
+                                .position(|entry| self.multi.contains(&entry.path))
+                        });
                 }
             } else {
-                self.multi.insert(index);
+                self.multi.insert(path.clone());
+                self.selection_history.retain(|p| p != &path);
+                self.selection_history.push(path);
                 self.selected = Some(index);
             }
         } else {
             self.multi.clear();
-            self.multi.insert(index);
+            self.selection_history.clear();
+            self.selection_history.push(path.clone());
+            self.last_toggled_path = Some(path.clone());
+            self.multi.insert(path);
             self.selected = Some(index);
         }
         self.focus = index;
@@ -404,22 +481,39 @@ impl PanelState {
         self.multi.len()
     }
 
-    /// Caminhos selecionados; sem seleção explícita, usa o item focado.
+    /// Caminhos explicitamente selecionados, na ordem da listagem.
+    ///
+    /// Sem seleção explícita retorna vazio — NÃO há fallback silencioso para
+    /// o item focado. Operações destrutivas/de transferência (excluir,
+    /// copiar, mover, renomear, tags, checksums, plugins) consomem isto e
+    /// devem avisar o usuário para selecionar primeiro. O fallback para o
+    /// focado existe apenas em [`Self::selected_or_focused_paths`], usado
+    /// pelos fluxos de abertura de item único (abrir com/default), e nos
+    /// fluxos que já lêem `focus` diretamente (Enter/abrir, revelar,
+    /// extrair, preview).
     fn selected_paths(&self) -> Vec<PathBuf> {
-        let indices: Vec<usize> = if self.multi.is_empty() {
-            if self.entries.is_empty() {
-                Vec::new()
-            } else {
-                vec![self.focus]
-            }
-        } else {
-            self.multi.iter().copied().collect()
-        };
-        indices
-            .into_iter()
-            .filter_map(|index| self.entries.get(index))
+        self.entries
+            .iter()
+            .filter(|entry| self.multi.contains(&entry.path))
             .map(|entry| entry.path.clone())
             .collect()
+    }
+
+    /// Seleção explícita ou, na ausência dela, o item focado.
+    ///
+    /// Reservado ao fluxo documentado de item único de *abrir*
+    /// (`open_with`/`open_with_default`): abrir é não-destrutivo e o foco é
+    /// o alvo natural, como no Enter. Nunca usar em operações
+    /// destrutivas/de transferência.
+    fn selected_or_focused_paths(&self) -> Vec<PathBuf> {
+        let selected = self.selected_paths();
+        if !selected.is_empty() {
+            return selected;
+        }
+        self.entries
+            .get(self.focus)
+            .map(|entry| vec![entry.path.clone()])
+            .unwrap_or_default()
     }
 
     /// Diretório atual e listagem, para a status bar.
@@ -631,6 +725,11 @@ struct BatchRenameDialog {
     running: bool,
     /// Resultado da última execução (mostrado no próprio modal).
     result: Option<BatchRenameOutcome>,
+    /// Cache da validação: `(padrão, caminhos, resultado)`.
+    ///
+    /// A validação consulta o filesystem (`exists`) e é recalculada apenas
+    /// quando o padrão ou a lista de arquivos muda — não a cada frame.
+    validation_cache: Option<(String, Vec<PathBuf>, Option<String>)>,
 }
 
 /// Resultado de uma renomeação em lote.
@@ -2009,9 +2108,15 @@ impl AranduApp {
     }
 
     /// Enfileira cópia/movimento da seleção ativa para o painel oposto.
+    ///
+    /// Transferência: atua apenas sobre seleção explícita (sem fallback ao
+    /// focado) e avisa quando não há nada selecionado.
     fn start_transfer(&mut self, kind: OpKind) {
         let paths = self.active_panel().selected_paths();
         if paths.is_empty() {
+            self.ops.notice = Some(Notice::error(
+                rust_i18n::t!("selection_required").to_string(),
+            ));
             return;
         }
         let target = self.other_cwd();
@@ -2025,8 +2130,14 @@ impl AranduApp {
     }
 
     /// Abre o diálogo de renomeação para o primeiro item selecionado.
+    ///
+    /// Renomear é mutante: exige seleção explícita (clique ou Enter no item
+    /// focado, que o seleciona) em vez de agir silenciosamente sobre o foco.
     fn start_rename(&mut self) {
         let Some(path) = self.active_panel().selected_paths().into_iter().next() else {
+            self.ops.notice = Some(Notice::error(
+                rust_i18n::t!("selection_required").to_string(),
+            ));
             return;
         };
         let name = path
@@ -2040,10 +2151,13 @@ impl AranduApp {
         });
     }
 
-    /// Abre o editor de tags para a seleção do painel ativo (ou o item focado).
+    /// Abre o editor de tags para a seleção explícita do painel ativo.
     fn start_tag_editor(&mut self) {
         let paths = self.active_panel().selected_paths();
         if paths.is_empty() {
+            self.ops.notice = Some(Notice::error(
+                rust_i18n::t!("selection_required").to_string(),
+            ));
             return;
         }
         self.tag_editor = Some(TagEditorState {
@@ -2066,6 +2180,9 @@ impl AranduApp {
             .filter(|path| path.is_file())
             .collect();
         if paths.is_empty() {
+            self.ops.notice = Some(Notice::error(
+                rust_i18n::t!("selection_required").to_string(),
+            ));
             return;
         }
 
@@ -2133,11 +2250,19 @@ impl AranduApp {
             pattern: "{name}{ext}".to_owned(),
             running: false,
             result: None,
+            validation_cache: None,
         });
         self.ops.notice = None;
     }
 
     /// Executa as renomeações confirmadas em background, agregando resultados.
+    ///
+    /// Não roteia pela `OpQueue`: `ops::rename_entry` (usado por
+    /// `OpKind::Rename`, cujo destino é um *nome*) resolve conflitos com
+    /// `unique_destination`, renomeando silenciosamente para outro nome em
+    /// vez de falhar — incompatível com a semântica do lote, que deve
+    /// falhar por item sem sobrescrever. A fila também não agregaria os
+    /// resultados por item no modal. Fica neste worker dedicado.
     fn apply_batch_rename(&mut self, renames: Vec<(PathBuf, String)>) {
         if self.batch_rename_job.is_some() {
             return;
@@ -2154,10 +2279,32 @@ impl AranduApp {
                     failures.push((path, rust_i18n::t!("batch_rename_no_parent").to_string()));
                     continue;
                 };
-                let target = parent.join(new_name.trim());
+                let new_name = new_name.trim();
+                let target = parent.join(new_name);
                 if target == path {
                     succeeded += 1;
                     continue;
+                }
+                // Re-checagem imediatamente antes do rename: algo pode ter
+                // criado o destino entre a validação do diálogo e aqui.
+                // Nunca sobrescreve; registra falha por item (superfície:
+                // `BatchRenameOutcome.failures`, exibida no modal/notícia).
+                // Exceção: destino que é o próprio arquivo (ex.: rename
+                // só-de-caixa em filesystem case-insensitive, detectado por
+                // igualdade de `canonicalize`) é permitido.
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    let same_file =
+                        match (std::fs::canonicalize(&path), std::fs::canonicalize(&target)) {
+                            (Ok(source), Ok(dest)) => source == dest,
+                            _ => false,
+                        };
+                    if !same_file {
+                        failures.push((
+                            path,
+                            rust_i18n::t!("batch_rename_exists", name = new_name).to_string(),
+                        ));
+                        continue;
+                    }
                 }
                 match std::fs::rename(&path, &target) {
                     Ok(()) => {
@@ -2313,7 +2460,9 @@ impl AranduApp {
     /// executado direto. Caso contrário abre o diálogo para escolher o app
     /// padrão do sistema, reusar um comando existente ou digitar um novo.
     fn start_open_with(&mut self) {
-        let paths = self.active_panel().selected_paths();
+        // Fluxo de abertura (não-destrutivo): mantém o fallback documentado
+        // para o item focado quando nada está explicitamente selecionado.
+        let paths = self.active_panel().selected_or_focused_paths();
         if paths.is_empty() {
             self.ops.notice = Some(Notice::error(
                 rust_i18n::t!("open_with_no_selection").to_string(),
@@ -2335,7 +2484,9 @@ impl AranduApp {
 
     /// Abre a seleção no aplicativo padrão do sistema operacional.
     fn open_with_default(&mut self) {
-        let paths = self.active_panel().selected_paths();
+        // Fluxo de abertura (não-destrutivo): fallback ao focado permitido
+        // (ver `selected_or_focused_paths`).
+        let paths = self.active_panel().selected_or_focused_paths();
         if paths.is_empty() {
             self.ops.notice = Some(Notice::error(
                 rust_i18n::t!("open_with_no_selection").to_string(),
@@ -3209,12 +3360,19 @@ impl AranduApp {
         }
     }
 
-    /// Pede confirmação para enviar a seleção à lixeira.
+    /// Pede confirmação para enviar a seleção explícita à lixeira.
+    ///
+    /// Exclusão é destrutiva: sem seleção explícita nada acontece ao item
+    /// focado; o usuário é avisado para selecionar primeiro.
     fn request_delete(&mut self) {
         let paths = self.active_panel().selected_paths();
-        if !paths.is_empty() {
-            self.delete_confirm = Some(paths);
+        if paths.is_empty() {
+            self.ops.notice = Some(Notice::error(
+                rust_i18n::t!("selection_required").to_string(),
+            ));
+            return;
         }
+        self.delete_confirm = Some(paths);
     }
 
     /// Confirma a exclusão pendente (não desfazível).
@@ -3477,6 +3635,8 @@ impl AranduApp {
     /// comando roda são coalescidas na última.
     fn run_plugin_command(&mut self, name: &str) {
         let panel = self.active_panel();
+        // Plugins recebem apenas a seleção explícita: comandos arbitrários
+        // podem ser destrutivos, então não há fallback ao item focado.
         let ctx = PluginContext {
             paths: panel.selected_paths(),
             current_dir: panel.cwd.clone(),
@@ -5153,7 +5313,21 @@ impl AranduApp {
 
         if let Some(mut dialog) = self.batch_rename.take() {
             let renames = batch_renames(&dialog.paths, &dialog.pattern);
-            let validation = validate_batch_renames(&renames);
+            // Validação (toca o filesystem) só quando padrão/lista muda;
+            // frames seguintes reusam o resultado cacheado no diálogo.
+            let validation = match &dialog.validation_cache {
+                Some((cached_pattern, cached_paths, cached_result))
+                    if *cached_pattern == dialog.pattern && *cached_paths == dialog.paths =>
+                {
+                    cached_result.clone()
+                }
+                _ => {
+                    let result = validate_batch_renames(&renames);
+                    dialog.validation_cache =
+                        Some((dialog.pattern.clone(), dialog.paths.clone(), result.clone()));
+                    result
+                }
+            };
             let mut submit = false;
             let mut cancel = false;
 
@@ -5778,7 +5952,7 @@ fn draw_panel(
                 scroll.show_rows(ui, ROW_H, entries.len(), |ui, range| {
                     for index in range {
                         let entry = &entries[index];
-                        let selected = selection.contains(&index);
+                        let selected = selection.contains(&entry.path);
                         let style = RowStyle {
                             selected,
                             focused: focused == index,
@@ -5808,7 +5982,7 @@ fn draw_panel(
                                 let Some(entry) = entries.get(index) else {
                                     break;
                                 };
-                                let selected = selection.contains(&index);
+                                let selected = selection.contains(&entry.path);
                                 let style = RowStyle {
                                     selected,
                                     focused: focused == index,
@@ -7986,6 +8160,7 @@ mod tests {
             pattern: String::new(),
             running: false,
             result: None,
+            validation_cache: None,
         });
 
         app.apply_batch_rename(vec![
@@ -8024,6 +8199,127 @@ mod tests {
                 .iter()
                 .any(|entry| entry.name == "novo.txt")
         );
+    }
+
+    #[test]
+    fn multi_selection_survives_reload_by_path() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        for name in ["b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.path().join(name), b"x").expect("cria arquivo");
+        }
+        let mut app = AranduApp::new_at(Config::default(), dir.path());
+        let index_of = |app: &AranduApp, name: &str| {
+            app.left
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .expect("entrada do fixture")
+        };
+        app.left.select(index_of(&app, "b.txt"), false);
+        app.left.select(index_of(&app, "d.txt"), true);
+        let before = app.left.selected_paths();
+        assert_eq!(before.len(), 2);
+
+        // Novo arquivo que ordena antes dos selecionados desloca os índices.
+        fs::write(dir.path().join("a.txt"), b"y").expect("cria arquivo");
+        app.left.reload();
+
+        assert_eq!(
+            app.left.selected_paths(),
+            before,
+            "seleção por caminho sobrevive ao reload"
+        );
+        assert_eq!(app.left.selected_count(), 2);
+        let primary = app.left.selected.expect("seleção primária recalculada");
+        assert_eq!(app.left.entries[primary].name, "d.txt");
+
+        // Arquivo selecionado que some sai da seleção no próximo reload.
+        fs::remove_file(dir.path().join("d.txt")).expect("remove arquivo");
+        app.left.reload();
+        assert_eq!(app.left.selected_paths(), vec![before[0].clone()]);
+    }
+
+    #[test]
+    fn delete_and_copy_without_selection_do_not_act_on_focused() {
+        let (_dir, mut app) = fixture_app();
+        assert_eq!(app.left.selected_count(), 0);
+        assert!(app.left.selected_paths().is_empty());
+
+        app.request_delete();
+        assert!(app.delete_confirm.is_none(), "nada a excluir sem seleção");
+        assert_eq!(
+            app.ops.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some(rust_i18n::t!("selection_required").to_string().as_str())
+        );
+
+        app.start_transfer(OpKind::Copy);
+        assert_eq!(
+            app.ops.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some(rust_i18n::t!("selection_required").to_string().as_str()),
+            "cópia sem seleção avisa em vez de copiar o focado"
+        );
+    }
+
+    #[test]
+    fn toggle_off_restores_most_recently_selected_as_primary() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.path().join(name), b"x").expect("cria arquivo");
+        }
+        let mut app = AranduApp::new_at(Config::default(), dir.path());
+        let index_of = |app: &AranduApp, name: &str| {
+            app.left
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .expect("entrada do fixture")
+        };
+        app.left.select(index_of(&app, "a.txt"), false);
+        app.left.select(index_of(&app, "b.txt"), true);
+        let c = index_of(&app, "c.txt");
+        app.left.select(c, true);
+        assert_eq!(app.left.selected, Some(c));
+
+        app.left.select(c, true);
+        assert_eq!(
+            app.left.selected,
+            Some(index_of(&app, "b.txt")),
+            "ao desligar o primário, volta o restante mais recente (b), não o menor índice (a)"
+        );
+        assert_eq!(app.left.selected_count(), 2);
+    }
+
+    #[test]
+    fn batch_rename_does_not_overwrite_existing_target() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        let origem = dir.path().join("origem.txt");
+        let destino = dir.path().join("destino.txt");
+        fs::write(&origem, b"origem").expect("cria origem");
+        fs::write(&destino, b"destino").expect("cria destino");
+        let mut app = AranduApp::new_at(Config::default(), dir.path());
+        app.batch_rename = Some(BatchRenameDialog {
+            paths: vec![origem.clone()],
+            pattern: String::new(),
+            running: false,
+            result: None,
+            validation_cache: None,
+        });
+
+        app.apply_batch_rename(vec![(origem.clone(), "destino.txt".to_owned())]);
+        for _ in 0..200 {
+            if app.batch_rename_job.is_none() {
+                break;
+            }
+            app.pump_batch_rename();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dialog = app.batch_rename.as_ref().expect("modal permanece aberto");
+        let outcome = dialog.result.as_ref().expect("resultado exibido no modal");
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].0, origem);
+        assert!(origem.exists(), "origem não é movida sobre alvo existente");
+        assert_eq!(fs::read(&destino).expect("lê destino"), b"destino");
     }
 
     #[test]

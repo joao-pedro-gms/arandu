@@ -73,6 +73,7 @@ tags_targets = "%{count} files will be tagged"
 tags_empty = "No tags"
 tags_invalid = "Invalid tag."
 op_failed = "Operation failed: %{error}"
+selection_required = "Select an item first (click it or press Enter on it)."
 undo_done = "Operation undone"
 op_cancelled = "Operation cancelled"
 

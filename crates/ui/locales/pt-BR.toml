@@ -73,6 +73,7 @@ tags_targets = "%{count} arquivos serão etiquetados"
 tags_empty = "Sem tags"
 tags_invalid = "Tag inválida."
 op_failed = "Falha na operação: %{error}"
+selection_required = "Selecione um item primeiro (clique nele ou pressione Enter)."
 undo_done = "Operação desfeita"
 op_cancelled = "Operação cancelada"
 

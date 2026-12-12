@@ -635,7 +635,8 @@ mod tests {
         assert!(entries.is_empty());
     }
 
-    #[cfg(unix)]
+    // Só Linux: o APFS (macOS) rejeita nomes não-UTF8 já na criação do arquivo.
+    #[cfg(target_os = "linux")]
     #[test]
     fn scan_keeps_non_utf8_names_lossy() {
         use std::os::unix::ffi::OsStrExt;

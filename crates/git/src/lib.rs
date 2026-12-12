@@ -2009,9 +2009,12 @@ mod tests {
         let outside = repo.root().parent().unwrap().join("fora.txt");
         assert!(repo.stage(&[outside.join("..").join("fora.txt")]).is_err());
         let traversal = repo.root().join("../fora.txt");
+        // A variante exata da rejeição varia com a normalização de paths da
+        // plataforma (InvalidPath × PathOutsideRepository); o essencial é
+        // que o stage seja recusado.
         assert!(matches!(
             repo.stage(std::slice::from_ref(&traversal)),
-            Err(GitError::InvalidPath(_))
+            Err(GitError::InvalidPath(_)) | Err(GitError::PathOutsideRepository(_))
         ));
     }
 

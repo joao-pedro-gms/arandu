@@ -819,6 +819,7 @@ impl AranduApp {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.rename = Some(RenameDialog {
+            needs_focus: true,
             path,
             name,
             error: None,
@@ -835,6 +836,7 @@ impl AranduApp {
             return;
         }
         self.tag_editor = Some(TagEditorState {
+            needs_focus: true,
             paths,
             input: String::new(),
             error: None,
@@ -920,6 +922,7 @@ impl AranduApp {
             return;
         }
         self.batch_rename = Some(BatchRenameDialog {
+            needs_focus: true,
             paths,
             pattern: "{name}{ext}".to_owned(),
             running: false,
@@ -1050,6 +1053,7 @@ impl AranduApp {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "archive".to_owned());
         self.compress = Some(CompressDialog {
+            needs_focus: true,
             sources,
             destination_dir: self.other_cwd(),
             name: format!("{base}.zip"),
@@ -1149,6 +1153,7 @@ impl AranduApp {
             return;
         }
         self.open_with_dialog = Some(OpenWithDialog {
+            needs_focus: true,
             paths,
             command: String::new(),
             error: None,
@@ -3142,6 +3147,7 @@ mod tests {
         let old = dir.path().join("antigo.txt");
         let missing = dir.path().join("sumiu.txt");
         app.batch_rename = Some(BatchRenameDialog {
+            needs_focus: true,
             paths: vec![old.clone(), missing.clone()],
             pattern: String::new(),
             running: false,
@@ -3287,6 +3293,7 @@ mod tests {
         fs::write(&destino, b"destino").expect("cria destino");
         let mut app = AranduApp::new_at(Config::default(), dir.path());
         app.batch_rename = Some(BatchRenameDialog {
+            needs_focus: true,
             paths: vec![origem.clone()],
             pattern: String::new(),
             running: false,

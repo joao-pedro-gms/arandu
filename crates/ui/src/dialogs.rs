@@ -19,6 +19,9 @@ use super::{AranduApp, Notice, hash_row};
 
 /// Diálogo de renomeação.
 pub(super) struct RenameDialog {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     pub(super) path: PathBuf,
     pub(super) name: String,
     pub(super) error: Option<String>,
@@ -26,6 +29,9 @@ pub(super) struct RenameDialog {
 
 /// Editor de tags (F4).
 pub(super) struct TagEditorState {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     /// Caminhos que receberão a tag digitada.
     pub(super) paths: Vec<PathBuf>,
     /// Tag em digitação.
@@ -55,6 +61,9 @@ pub(super) struct ChecksumsDialog {
 
 /// Diálogo de renomeação em lote (F7).
 pub(super) struct BatchRenameDialog {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     pub(super) paths: Vec<PathBuf>,
     pub(super) pattern: String,
     /// Renomeações em andamento em background.
@@ -84,6 +93,9 @@ pub(super) struct BatchRenameJob {
 /// O nome digitado decide o formato pela extensão; o arquivo é criado no
 /// diretório do painel oposto, como em cópia/movimento.
 pub(super) struct CompressDialog {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     pub(super) sources: Vec<PathBuf>,
     pub(super) destination_dir: PathBuf,
     pub(super) name: String,
@@ -91,6 +103,9 @@ pub(super) struct CompressDialog {
 
 /// Diálogo "Abrir com" para arquivos sem app configurado.
 pub(super) struct OpenWithDialog {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     /// Alvos da abertura.
     pub(super) paths: Vec<PathBuf>,
     /// Comando digitado (sem shell; placeholders `{path}`/`{paths}`).
@@ -148,7 +163,8 @@ impl AranduApp {
                 ui.label(rust_i18n::t!("rename_label"));
                 let response = ui
                     .add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY));
-                if !response.has_focus() {
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
                     response.request_focus();
                 }
                 if let Some(error) = &dialog.error {
@@ -242,7 +258,8 @@ impl AranduApp {
                         .hint_text(rust_i18n::t!("tags_input_placeholder"))
                         .desired_width(f32::INFINITY),
                 );
-                if !response.has_focus() {
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
                     response.request_focus();
                 }
                 if let Some(error) = dialog.error.take() {
@@ -308,7 +325,8 @@ impl AranduApp {
                 ui.label(rust_i18n::t!("compress_output_label"));
                 let response = ui
                     .add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY));
-                if !response.has_focus() {
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
                     response.request_focus();
                 }
                 let valid = archive::detect_format(Path::new(dialog.name.trim())).is_some();
@@ -405,8 +423,11 @@ impl AranduApp {
                         .hint_text(rust_i18n::t!("open_with_command_hint"))
                         .desired_width(f32::INFINITY),
                 );
-                if !response.has_focus() && dialog.error.is_none() {
-                    response.request_focus();
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
+                    if dialog.error.is_none() {
+                        response.request_focus();
+                    }
                 }
                 ui.label(
                     RichText::new(rust_i18n::t!("open_with_command_help"))
@@ -542,7 +563,8 @@ impl AranduApp {
                         .hint_text("{name}{ext}")
                         .desired_width(f32::INFINITY),
                 );
-                if !response.has_focus() {
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
                     response.request_focus();
                 }
                 ui.label(
@@ -651,7 +673,8 @@ impl AranduApp {
                 ui.label(rust_i18n::t!("git_branch_new_label"));
                 let response = ui
                     .add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY));
-                if !response.has_focus() {
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
                     response.request_focus();
                 }
                 if let Some(error) = &dialog.error {
@@ -708,7 +731,8 @@ impl AranduApp {
                         .hint_text(rust_i18n::t!("git_stash_push_placeholder"))
                         .desired_width(f32::INFINITY),
                 );
-                if !response.has_focus() {
+                if dialog.needs_focus {
+                    dialog.needs_focus = false;
                     response.request_focus();
                 }
                 if let Some(error) = &dialog.error {

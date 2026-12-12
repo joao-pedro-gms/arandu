@@ -291,6 +291,7 @@ impl AranduApp {
                                     .input_mut(|input| input.consume_key(Modifiers::NONE, Key::N));
                                 if new_branch {
                                     self.git.branch_dialog = Some(BranchDialog {
+                                        needs_focus: true,
                                         name: String::new(),
                                         error: None,
                                     });
@@ -323,6 +324,7 @@ impl AranduApp {
                                 ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::S));
                             if stash_push {
                                 self.git.stash_dialog = Some(StashDialog {
+                                    needs_focus: true,
                                     message: String::new(),
                                     error: None,
                                 });

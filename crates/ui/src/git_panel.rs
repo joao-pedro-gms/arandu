@@ -91,12 +91,18 @@ pub(super) fn run_git_action(dir: &Path, action: &GitAction) -> Result<(), GitAc
 
 /// Diálogo de criação de branch (N na aba Branches).
 pub(super) struct BranchDialog {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     pub(super) name: String,
     pub(super) error: Option<String>,
 }
 
 /// Diálogo de stash push (S na aba Stashes).
 pub(super) struct StashDialog {
+    /// Pedir foco do campo de texto só no frame de abertura; depois disso
+    /// o foco é do usuário (sem re-pedir a cada frame).
+    pub(super) needs_focus: bool,
     pub(super) message: String,
     pub(super) error: Option<String>,
 }

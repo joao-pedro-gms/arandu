@@ -114,9 +114,30 @@ pub(super) struct OpenWithDialog {
     pub(super) error: Option<String>,
 }
 
+/// Diálogos modais de `AranduApp`: no máximo um aberto por vez.
+///
+/// Substitui os antigos campos `Option` individuais (rename, tag_editor,
+/// checksums, batch_rename, compress, open_with_dialog, delete_confirm),
+/// que permitiam modais empilhados. Diálogos do painel Git continuam em
+/// `GitState` (branch/stash/confirm são escopo daquele painel) e o
+/// quick-open mantém estado próprio (overlay de busca, não um modal).
+pub(super) enum Dialog {
+    DeleteConfirm(Vec<PathBuf>),
+    Rename(RenameDialog),
+    TagEditor(TagEditorState),
+    Checksums(ChecksumsDialog),
+    BatchRename(BatchRenameDialog),
+    Compress(CompressDialog),
+    OpenWith(OpenWithDialog),
+}
+
 impl AranduApp {
     pub(super) fn draw_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(paths) = self.delete_confirm.clone() {
+        let delete_paths = match &self.dialog {
+            Some(Dialog::DeleteConfirm(paths)) => Some(paths.clone()),
+            _ => None,
+        };
+        if let Some(paths) = delete_paths {
             let mut confirm = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::unique("delete-confirm")).show(ctx, |ui| {
@@ -149,11 +170,17 @@ impl AranduApp {
             if confirm {
                 self.confirm_delete();
             } else if cancel {
-                self.delete_confirm = None;
+                self.dialog = None;
             }
         }
 
-        if let Some(mut dialog) = self.rename.take() {
+        if let Some(mut dialog) = match self.dialog.take() {
+            Some(Dialog::Rename(dialog)) => Some(dialog),
+            other => {
+                self.dialog = other;
+                None
+            }
+        } {
             let mut submit = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::unique("rename-dialog")).show(ctx, |ui| {
@@ -194,7 +221,7 @@ impl AranduApp {
                 let name = dialog.name.trim().to_owned();
                 if name.is_empty() {
                     dialog.error = Some(rust_i18n::t!("rename_empty").to_string());
-                    self.rename = Some(dialog);
+                    self.dialog = Some(Dialog::Rename(dialog));
                 } else {
                     match self.queue.enqueue(Op::new(
                         OpKind::Rename,
@@ -209,16 +236,22 @@ impl AranduApp {
                                 rust_i18n::t!("op_failed", error = error.to_string()).to_string();
                             dialog.error = Some(message.clone());
                             self.ops.notice = Some(Notice::error(message));
-                            self.rename = Some(dialog);
+                            self.dialog = Some(Dialog::Rename(dialog));
                         }
                     }
                 }
             } else if !cancel {
-                self.rename = Some(dialog);
+                self.dialog = Some(Dialog::Rename(dialog));
             }
         }
 
-        if let Some(mut dialog) = self.tag_editor.take() {
+        if let Some(mut dialog) = match self.dialog.take() {
+            Some(Dialog::TagEditor(dialog)) => Some(dialog),
+            other => {
+                self.dialog = other;
+                None
+            }
+        } {
             // União das tags dos alvos, usada para exibir e remover.
             let mut union = std::collections::BTreeSet::new();
             for path in &dialog.paths {
@@ -294,7 +327,7 @@ impl AranduApp {
                 let tag = dialog.input.trim().to_owned();
                 if tag.is_empty() {
                     dialog.error = Some(rust_i18n::t!("tags_invalid").to_string());
-                    self.tag_editor = Some(dialog);
+                    self.dialog = Some(Dialog::TagEditor(dialog));
                 } else {
                     let added = dialog
                         .paths
@@ -308,14 +341,20 @@ impl AranduApp {
                     } else {
                         dialog.error = Some(rust_i18n::t!("tags_invalid").to_string());
                     }
-                    self.tag_editor = Some(dialog);
+                    self.dialog = Some(Dialog::TagEditor(dialog));
                 }
             } else if !cancel {
-                self.tag_editor = Some(dialog);
+                self.dialog = Some(Dialog::TagEditor(dialog));
             }
         }
 
-        if let Some(mut dialog) = self.compress.take() {
+        if let Some(mut dialog) = match self.dialog.take() {
+            Some(Dialog::Compress(dialog)) => Some(dialog),
+            other => {
+                self.dialog = other;
+                None
+            }
+        } {
             let mut submit = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::unique("compress-dialog")).show(ctx, |ui| {
@@ -370,11 +409,17 @@ impl AranduApp {
             if submit && archive::detect_format(Path::new(&name)).is_some() {
                 self.begin_compress(dialog, name);
             } else if !cancel {
-                self.compress = Some(dialog);
+                self.dialog = Some(Dialog::Compress(dialog));
             }
         }
 
-        if let Some(mut dialog) = self.open_with_dialog.take() {
+        if let Some(mut dialog) = match self.dialog.take() {
+            Some(Dialog::OpenWith(dialog)) => Some(dialog),
+            other => {
+                self.dialog = other;
+                None
+            }
+        } {
             let configured: Vec<(String, String)> = self
                 .config
                 .open_with
@@ -468,17 +513,23 @@ impl AranduApp {
                 let command = dialog.command.trim().to_owned();
                 if command.is_empty() {
                     dialog.error = Some(rust_i18n::t!("open_with_empty_command").to_string());
-                    self.open_with_dialog = Some(dialog);
+                    self.dialog = Some(Dialog::OpenWith(dialog));
                 } else if let Some(first) = dialog.paths.first() {
                     self.remember_open_command(first, &command);
                     self.execute_open_command(&command, &dialog.paths);
                 }
             } else if !cancel {
-                self.open_with_dialog = Some(dialog);
+                self.dialog = Some(Dialog::OpenWith(dialog));
             }
         }
 
-        if let Some(dialog) = self.checksums.take() {
+        if let Some(dialog) = match self.dialog.take() {
+            Some(Dialog::Checksums(dialog)) => Some(dialog),
+            other => {
+                self.dialog = other;
+                None
+            }
+        } {
             let mut close = false;
             let modal = egui::Modal::new(egui::Id::unique("checksums-dialog")).show(ctx, |ui| {
                 ui.set_min_width(640.0);
@@ -529,11 +580,17 @@ impl AranduApp {
                 close = true;
             }
             if !close {
-                self.checksums = Some(dialog);
+                self.dialog = Some(Dialog::Checksums(dialog));
             }
         }
 
-        if let Some(mut dialog) = self.batch_rename.take() {
+        if let Some(mut dialog) = match self.dialog.take() {
+            Some(Dialog::BatchRename(dialog)) => Some(dialog),
+            other => {
+                self.dialog = other;
+                None
+            }
+        } {
             let renames = batch_renames(&dialog.paths, &dialog.pattern);
             // Validação (toca o filesystem) só quando padrão/lista muda;
             // frames seguintes reusam o resultado cacheado no diálogo.
@@ -656,10 +713,10 @@ impl AranduApp {
                     .into_iter()
                     .map(|(path, _, new_name)| (path, new_name))
                     .collect();
-                self.batch_rename = Some(dialog);
+                self.dialog = Some(Dialog::BatchRename(dialog));
                 self.apply_batch_rename(pairs);
             } else if !cancel {
-                self.batch_rename = Some(dialog);
+                self.dialog = Some(Dialog::BatchRename(dialog));
             }
         }
 

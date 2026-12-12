@@ -19,7 +19,7 @@ mod input;
 mod panel;
 
 use dialogs::{
-    BatchRenameDialog, BatchRenameJob, BatchRenameOutcome, ChecksumsDialog, CompressDialog,
+    BatchRenameDialog, BatchRenameJob, BatchRenameOutcome, ChecksumsDialog, CompressDialog, Dialog,
     FileHashes, OpenWithDialog, RenameDialog, TagEditorState,
 };
 mod preview;
@@ -347,26 +347,14 @@ pub struct AranduApp {
     undo: UndoStack,
     /// Estado da barra de operações e avisos.
     ops: OpsState,
-    /// Exclusões aguardando confirmação.
-    delete_confirm: Option<Vec<PathBuf>>,
-    /// Renomeação em edição.
-    rename: Option<RenameDialog>,
-    /// Editor de tags aberto (F4).
-    tag_editor: Option<TagEditorState>,
-    /// Diálogo de checksums aberto (F9).
-    checksums: Option<ChecksumsDialog>,
-    /// Diálogo de renomeação em lote aberto (F7).
-    batch_rename: Option<BatchRenameDialog>,
+    /// Diálogo modal aberto (no máximo um por vez; ver `Dialog`).
+    dialog: Option<Dialog>,
     /// Renomeação em lote em andamento (background).
     batch_rename_job: Option<BatchRenameJob>,
-    /// Diálogo de compressão aberto (F8).
-    compress: Option<CompressDialog>,
     /// Compressão em andamento (background).
     compress_job: Option<ArchiveJob>,
     /// Extração em andamento (background).
     extract_job: Option<ArchiveJob>,
-    /// Diálogo "Abrir com" aberto (F11 sem app configurado).
-    open_with_dialog: Option<OpenWithDialog>,
     /// Executor de abertura externa (substituível em testes).
     open_executor: Arc<dyn OpenExecutor>,
     /// Tags dos arquivos, persistidas em `tags.toml`.
@@ -507,16 +495,10 @@ impl AranduApp {
             queue: OpQueue::new(),
             undo: UndoStack::default(),
             ops: OpsState::default(),
-            delete_confirm: None,
-            rename: None,
-            tag_editor: None,
-            checksums: None,
-            batch_rename: None,
+            dialog: None,
             batch_rename_job: None,
-            compress: None,
             compress_job: None,
             extract_job: None,
-            open_with_dialog: None,
             open_executor: Arc::new(SystemOpenExecutor),
             tags,
             tags_generation: 0,
@@ -818,12 +800,12 @@ impl AranduApp {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.rename = Some(RenameDialog {
+        self.dialog = Some(Dialog::Rename(RenameDialog {
             needs_focus: true,
             path,
             name,
             error: None,
-        });
+        }));
     }
 
     /// Abre o editor de tags para a seleção explícita do painel ativo.
@@ -835,12 +817,12 @@ impl AranduApp {
             ));
             return;
         }
-        self.tag_editor = Some(TagEditorState {
+        self.dialog = Some(Dialog::TagEditor(TagEditorState {
             needs_focus: true,
             paths,
             input: String::new(),
             error: None,
-        });
+        }));
     }
 
     /// Abre o diálogo de checksums e dispara o cálculo em background.
@@ -877,17 +859,17 @@ impl AranduApp {
         });
 
         let count = paths.len();
-        self.checksums = Some(ChecksumsDialog {
+        self.dialog = Some(Dialog::Checksums(ChecksumsDialog {
             paths,
             results: vec![None; count],
             receiver: Some(receiver),
-        });
+        }));
         self.ops.notice = None;
     }
 
     /// Drena os resultados do cálculo de checksums sem bloquear.
     fn pump_checksums(&mut self) {
-        let Some(dialog) = self.checksums.as_mut() else {
+        let Some(Dialog::Checksums(dialog)) = self.dialog.as_mut() else {
             return;
         };
         let received: Vec<(usize, Result<FileHashes, String>)> = match &dialog.receiver {
@@ -921,14 +903,14 @@ impl AranduApp {
             ));
             return;
         }
-        self.batch_rename = Some(BatchRenameDialog {
+        self.dialog = Some(Dialog::BatchRename(BatchRenameDialog {
             needs_focus: true,
             paths,
             pattern: "{name}{ext}".to_owned(),
             running: false,
             result: None,
             validation_cache: None,
-        });
+        }));
         self.ops.notice = None;
     }
 
@@ -1002,7 +984,7 @@ impl AranduApp {
                 touched,
             ));
         });
-        if let Some(dialog) = self.batch_rename.as_mut() {
+        if let Some(Dialog::BatchRename(dialog)) = self.dialog.as_mut() {
             dialog.running = true;
             dialog.result = None;
         }
@@ -1024,7 +1006,7 @@ impl AranduApp {
         let failed = outcome.failures.len();
         let text =
             rust_i18n::t!("batch_rename_done", ok = outcome.succeeded, errors = failed).to_string();
-        if let Some(dialog) = self.batch_rename.as_mut() {
+        if let Some(Dialog::BatchRename(dialog)) = self.dialog.as_mut() {
             dialog.running = false;
             dialog.result = Some(outcome);
         } else {
@@ -1052,12 +1034,12 @@ impl AranduApp {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "archive".to_owned());
-        self.compress = Some(CompressDialog {
+        self.dialog = Some(Dialog::Compress(CompressDialog {
             needs_focus: true,
             sources,
             destination_dir: self.other_cwd(),
             name: format!("{base}.zip"),
-        });
+        }));
         self.ops.notice = None;
     }
 
@@ -1152,12 +1134,12 @@ impl AranduApp {
             self.execute_open_command(&command, &paths);
             return;
         }
-        self.open_with_dialog = Some(OpenWithDialog {
+        self.dialog = Some(Dialog::OpenWith(OpenWithDialog {
             needs_focus: true,
             paths,
             command: String::new(),
             error: None,
-        });
+        }));
         self.ops.notice = None;
     }
 
@@ -1510,15 +1492,20 @@ impl AranduApp {
             ));
             return;
         }
-        self.delete_confirm = Some(paths);
+        self.dialog = Some(Dialog::DeleteConfirm(paths));
     }
 
     /// Confirma a exclusão pendente (não desfazível).
     fn confirm_delete(&mut self) {
-        if let Some(paths) = self.delete_confirm.take() {
-            for path in paths {
-                self.enqueue_op(Op::new(OpKind::Delete, path, None));
+        let paths = match self.dialog.take() {
+            Some(Dialog::DeleteConfirm(paths)) => paths,
+            other => {
+                self.dialog = other;
+                return;
             }
+        };
+        for path in paths {
+            self.enqueue_op(Op::new(OpKind::Delete, path, None));
         }
     }
 
@@ -1852,13 +1839,7 @@ impl AranduApp {
     /// Indica se algum modal está aberto; nesse caso os hints da status bar
     /// continuam mostrando as ações do painel de arquivos.
     fn modal_open(&self) -> bool {
-        self.delete_confirm.is_some()
-            || self.rename.is_some()
-            || self.tag_editor.is_some()
-            || self.checksums.is_some()
-            || self.batch_rename.is_some()
-            || self.compress.is_some()
-            || self.open_with_dialog.is_some()
+        self.dialog.is_some()
             || self.git.branch_dialog.is_some()
             || self.git.stash_dialog.is_some()
             || self.git.confirm.is_some()
@@ -2017,27 +1998,23 @@ impl AranduApp {
     /// Se o cálculo de checksums terminou — usado em testes.
     #[cfg(test)]
     fn checksums_done(&self) -> bool {
-        self.checksums
-            .as_ref()
-            .is_some_and(|dialog| dialog.receiver.is_none())
+        matches!(&self.dialog, Some(Dialog::Checksums(dialog)) if dialog.receiver.is_none())
     }
 
     /// Hashes calculados, na ordem dos alvos — usado em testes.
     #[cfg(test)]
     fn checksums_results(&self) -> Vec<(String, String)> {
-        self.checksums
-            .as_ref()
-            .map(|dialog| {
-                dialog
-                    .results
-                    .iter()
-                    .filter_map(|result| match result {
-                        Some(Ok(hashes)) => Some((hashes.sha256.clone(), hashes.md5.clone())),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        match &self.dialog {
+            Some(Dialog::Checksums(dialog)) => dialog
+                .results
+                .iter()
+                .filter_map(|result| match result {
+                    Some(Ok(hashes)) => Some((hashes.sha256.clone(), hashes.md5.clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Injeta uma operação em andamento para testar a barra de progresso sem
@@ -2067,7 +2044,7 @@ mod tests {
     use super::git_panel::GitTab;
     use super::util::{action_description, format_modified, parse_hex_color, visible_breadcrumb};
     use super::{
-        AranduApp, BatchRenameDialog, GitAction, GitConfirm, IndexScanStatus, OpenExecutor,
+        AranduApp, BatchRenameDialog, Dialog, GitAction, GitConfirm, IndexScanStatus, OpenExecutor,
         PanelSide, PanelState, PreviewContent, PreviewEntry, PreviewKey, ViewMode,
         build_open_invocations,
     };
@@ -2908,7 +2885,10 @@ mod tests {
             harness.query_all_by_label(&body).count() >= 1,
             "esperava o aviso de lixeira não desfazível"
         );
-        assert!(harness.state().delete_confirm.is_some());
+        assert!(matches!(
+            harness.state().dialog,
+            Some(Dialog::DeleteConfirm(_))
+        ));
     }
 
     #[test]
@@ -3146,23 +3126,21 @@ mod tests {
         let mut app = AranduApp::new_at(Config::default(), dir.path());
         let old = dir.path().join("antigo.txt");
         let missing = dir.path().join("sumiu.txt");
-        app.batch_rename = Some(BatchRenameDialog {
+        app.dialog = Some(Dialog::BatchRename(BatchRenameDialog {
             needs_focus: true,
             paths: vec![old.clone(), missing.clone()],
             pattern: String::new(),
             running: false,
             result: None,
             validation_cache: None,
-        });
+        }));
 
         app.apply_batch_rename(vec![
             (old.clone(), "novo.txt".to_owned()),
             (missing.clone(), "destino.txt".to_owned()),
         ]);
         assert!(
-            app.batch_rename
-                .as_ref()
-                .is_some_and(|dialog| dialog.running),
+            matches!(&app.dialog, Some(Dialog::BatchRename(dialog)) if dialog.running),
             "o modal deveria indicar execução em andamento"
         );
         for _ in 0..200 {
@@ -3174,7 +3152,9 @@ mod tests {
         }
         assert!(app.batch_rename_job.is_none(), "job deveria terminar");
 
-        let dialog = app.batch_rename.as_ref().expect("modal permanece aberto");
+        let Some(Dialog::BatchRename(dialog)) = &app.dialog else {
+            panic!("modal permanece aberto");
+        };
         assert!(!dialog.running);
         let outcome = dialog.result.as_ref().expect("resultado exibido no modal");
         assert_eq!(outcome.succeeded, 1);
@@ -3241,7 +3221,10 @@ mod tests {
         assert!(app.left.selected_paths().is_empty());
 
         app.request_delete();
-        assert!(app.delete_confirm.is_none(), "nada a excluir sem seleção");
+        assert!(
+            !matches!(app.dialog, Some(Dialog::DeleteConfirm(_))),
+            "nada a excluir sem seleção"
+        );
         assert_eq!(
             app.ops.notice.as_ref().map(|notice| notice.text.as_str()),
             Some(rust_i18n::t!("selection_required").to_string().as_str())
@@ -3292,14 +3275,14 @@ mod tests {
         fs::write(&origem, b"origem").expect("cria origem");
         fs::write(&destino, b"destino").expect("cria destino");
         let mut app = AranduApp::new_at(Config::default(), dir.path());
-        app.batch_rename = Some(BatchRenameDialog {
+        app.dialog = Some(Dialog::BatchRename(BatchRenameDialog {
             needs_focus: true,
             paths: vec![origem.clone()],
             pattern: String::new(),
             running: false,
             result: None,
             validation_cache: None,
-        });
+        }));
 
         app.apply_batch_rename(vec![(origem.clone(), "destino.txt".to_owned())]);
         for _ in 0..200 {
@@ -3309,7 +3292,9 @@ mod tests {
             app.pump_batch_rename();
             std::thread::sleep(Duration::from_millis(5));
         }
-        let dialog = app.batch_rename.as_ref().expect("modal permanece aberto");
+        let Some(Dialog::BatchRename(dialog)) = &app.dialog else {
+            panic!("modal permanece aberto");
+        };
         let outcome = dialog.result.as_ref().expect("resultado exibido no modal");
         assert_eq!(outcome.succeeded, 0);
         assert_eq!(outcome.failures.len(), 1);
@@ -3557,7 +3542,7 @@ mod tests {
         harness.key_press(egui::Key::F4);
         harness.run();
         assert!(
-            harness.state().tag_editor.is_some(),
+            matches!(harness.state().dialog, Some(Dialog::TagEditor(_))),
             "F4 deveria abrir o editor de tags"
         );
         let title = rust_i18n::t!("tags_title").to_string();
@@ -3567,13 +3552,13 @@ mod tests {
         );
 
         // A digitação real vai para o `TextEdit`; aqui preenchemos o estado.
-        harness
-            .state_mut()
-            .tag_editor
-            .as_mut()
-            .expect("editor aberto")
-            .input
-            .push_str("urgente");
+        {
+            let app = harness.state_mut();
+            let Some(Dialog::TagEditor(editor)) = &mut app.dialog else {
+                panic!("editor aberto");
+            };
+            editor.input.push_str("urgente");
+        }
         harness.run();
         harness.key_press(egui::Key::Enter);
         harness.run();
@@ -3584,13 +3569,16 @@ mod tests {
             "Enter deveria adicionar a tag ao alvo"
         );
         assert!(
-            harness.state().tag_editor.is_some(),
+            matches!(harness.state().dialog, Some(Dialog::TagEditor(_))),
             "o editor continua aberto para adicionar mais tags"
         );
 
         harness.key_press(egui::Key::Escape);
         harness.run();
-        assert!(harness.state().tag_editor.is_none());
+        assert!(!matches!(
+            harness.state().dialog,
+            Some(Dialog::TagEditor(_))
+        ));
     }
 
     #[test]
@@ -3654,7 +3642,7 @@ mod tests {
         harness.key_press(egui::Key::F9);
         harness.run();
         assert!(
-            harness.state().checksums.is_some(),
+            matches!(harness.state().dialog, Some(Dialog::Checksums(_))),
             "F9 deveria abrir o diálogo de checksums"
         );
         let title = rust_i18n::t!("checksums_title").to_string();
@@ -3706,7 +3694,7 @@ mod tests {
         harness.key_press(egui::Key::F7);
         harness.run();
         assert!(
-            harness.state().batch_rename.is_some(),
+            matches!(harness.state().dialog, Some(Dialog::BatchRename(_))),
             "F7 deveria abrir o diálogo de renomeação em lote"
         );
         let title = rust_i18n::t!("batch_rename_title").to_string();
@@ -3743,11 +3731,9 @@ mod tests {
         harness.key_press(egui::Key::F8);
         harness.run();
 
-        let dialog = harness
-            .state()
-            .compress
-            .as_ref()
-            .expect("F8 deveria abrir o diálogo de compressão");
+        let Some(Dialog::Compress(dialog)) = &harness.state().dialog else {
+            panic!("F8 deveria abrir o diálogo de compressão");
+        };
         assert_eq!(dialog.name, "fixture-file.txt.zip");
         assert_eq!(dialog.destination_dir, dialog.sources[0].parent().unwrap());
 
@@ -3879,7 +3865,7 @@ mod tests {
             ]
         );
         assert!(executor.default_calls.lock().unwrap().is_empty());
-        assert!(harness.state().open_with_dialog.is_none());
+        assert!(!matches!(harness.state().dialog, Some(Dialog::OpenWith(_))));
     }
 
     #[test]
@@ -3930,7 +3916,7 @@ mod tests {
         harness.key_press(egui::Key::F11);
         harness.run();
 
-        assert!(harness.state().open_with_dialog.is_some());
+        assert!(matches!(harness.state().dialog, Some(Dialog::OpenWith(_))));
         let title = rust_i18n::t!("open_with_title").to_string();
         assert!(
             harness.query_all_by_label(&title).count() >= 1,
@@ -3960,18 +3946,17 @@ mod tests {
 
         harness.key_press(egui::Key::F11);
         harness.run();
-        let dialog = harness
-            .state_mut()
-            .open_with_dialog
-            .as_mut()
-            .expect("diálogo aberto");
+        let app = harness.state_mut();
+        let Some(Dialog::OpenWith(dialog)) = &mut app.dialog else {
+            panic!("diálogo aberto");
+        };
         dialog.command = "writer {path}".to_owned();
         harness.run();
 
         harness.key_press(egui::Key::Enter);
         harness.run();
 
-        assert!(harness.state().open_with_dialog.is_none());
+        assert!(!matches!(harness.state().dialog, Some(Dialog::OpenWith(_))));
         assert_eq!(
             harness
                 .state()
@@ -4171,7 +4156,7 @@ mod tests {
         harness.key_press(egui::Key::Delete);
         harness.run_steps(1);
         assert!(
-            harness.state().delete_confirm.is_none(),
+            !matches!(harness.state().dialog, Some(Dialog::DeleteConfirm(_))),
             "Delete na aba Log não pode cair na exclusão de arquivo"
         );
         assert_eq!(
@@ -4197,7 +4182,7 @@ mod tests {
         harness.key_press(egui::Key::F2);
         harness.run_steps(1);
         assert!(
-            harness.state().rename.is_some(),
+            matches!(harness.state().dialog, Some(Dialog::Rename(_))),
             "F2 deveria abrir o rename"
         );
 
@@ -4208,7 +4193,7 @@ mod tests {
         harness.drop_at(outside);
         harness.run_steps(3);
         assert!(
-            harness.state().rename.is_none(),
+            !matches!(harness.state().dialog, Some(Dialog::Rename(_))),
             "clique fora deveria fechar o modal de rename"
         );
     }

@@ -12,7 +12,7 @@ use egui::{Key, Modifiers};
 use super::git_panel::{BranchDialog, GitConfirm, GitTab, StashDialog};
 use super::panel::ViewMode;
 use super::util::key_name;
-use super::{AranduApp, Notice};
+use super::{AranduApp, Dialog, Notice};
 
 impl AranduApp {
     /// Alguma tecla pressionada no frame casa com os bindings da ação?
@@ -33,7 +33,7 @@ impl AranduApp {
     /// de confirmação tem prioridade: o cheatsheet não abre enquanto ele
     /// estiver ativo (e os dois nunca ficam abertos ao mesmo tempo).
     pub(super) fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if self.delete_confirm.is_some() {
+        if matches!(self.dialog, Some(Dialog::DeleteConfirm(_))) {
             let (enter, escape) = ctx.input_mut(|i| {
                 (
                     i.consume_key(Modifiers::NONE, Key::Enter),
@@ -43,14 +43,17 @@ impl AranduApp {
             if enter {
                 self.confirm_delete();
             } else if escape {
-                self.delete_confirm = None;
+                self.dialog = None;
             }
             return;
         }
 
         // O `TextEdit` dos diálogos de renomeação/edição de tags/"Abrir com"
         // recebe a digitação; os atalhos globais ficam suspensos.
-        if self.rename.is_some() || self.tag_editor.is_some() || self.open_with_dialog.is_some() {
+        if matches!(
+            self.dialog,
+            Some(Dialog::Rename(_) | Dialog::TagEditor(_) | Dialog::OpenWith(_))
+        ) {
             return;
         }
 
@@ -91,23 +94,23 @@ impl AranduApp {
         // ação) fecham; o restante da digitação/atalhos fica suspenso. O
         // cálculo em background pode terminar sozinho e o resultado é
         // descartado ao fechar.
-        if self.checksums.is_some() {
+        if matches!(self.dialog, Some(Dialog::Checksums(_))) {
             let pressed = pressed_keys(ctx);
             let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             if escape || self.action_pressed(Action::Checksums, &pressed) {
-                self.checksums = None;
+                self.dialog = None;
             }
             return;
         }
-        if self.batch_rename.is_some() {
+        if matches!(self.dialog, Some(Dialog::BatchRename(_))) {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.batch_rename = None;
+                self.dialog = None;
             }
             return;
         }
-        if self.compress.is_some() {
+        if matches!(self.dialog, Some(Dialog::Compress(_))) {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.compress = None;
+                self.dialog = None;
             }
             return;
         }

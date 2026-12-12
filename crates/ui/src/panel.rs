@@ -749,6 +749,17 @@ pub(super) fn draw_row(
     let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
     let id = ui.make_persistent_id(("entry", side, &entry.path));
     let response = ui.interact(rect, id, Sense::CLICK);
+    // Acessibilidade: papel de item de lista com nome e estado de seleção;
+    // o caminho completo vai na descrição (tooltip), útil p/ nomes truncados.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::ListItem,
+            true,
+            style.selected,
+            entry.name.clone(),
+        )
+    });
+    let response = response.on_hover_text(entry.path.display().to_string());
 
     let left = rect.left() + 6.0;
     let right = rect.right() - 6.0;
@@ -857,6 +868,17 @@ pub(super) fn draw_grid_cell(
     let (rect, _) = ui.allocate_exact_size(vec2(CELL_W, GRID_ROW_H), Sense::hover());
     let id = ui.make_persistent_id(("grid", side, &entry.path));
     let response = ui.interact(rect, id, Sense::CLICK);
+    // Acessibilidade: papel de item de lista com nome e estado de seleção;
+    // o caminho completo vai na descrição (tooltip), útil p/ nomes truncados.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::ListItem,
+            true,
+            style.selected,
+            entry.name.clone(),
+        )
+    });
+    let response = response.on_hover_text(entry.path.display().to_string());
 
     if style.selected {
         ui.painter()

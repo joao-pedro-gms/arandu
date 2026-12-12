@@ -49,7 +49,7 @@ column_modified = "Modificado"
 
 empty_dir = "Diretório vazio"
 error_dir_title = "Não foi possível abrir o diretório"
-splitter_hint = "Arraste para redimensionar"
+splitter_hint = "Arraste ou Ctrl+←/→ para redimensionar os painéis"
 items_count = "%{count} itens"
 selected_count = "%{count} selecionados"
 

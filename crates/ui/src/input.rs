@@ -129,6 +129,23 @@ impl AranduApp {
             return;
         }
 
+        // Splitter por teclado: Ctrl+←/→ redimensiona os painéis (o desenho
+        // continua impondo a largura mínima de cada lado).
+        let (split_left, split_right) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::CTRL, Key::ArrowLeft),
+                input.consume_key(Modifiers::CTRL, Key::ArrowRight),
+            )
+        });
+        if split_left {
+            self.split = (self.split - 0.02).clamp(0.05, 0.95);
+            return;
+        }
+        if split_right {
+            self.split = (self.split + 0.02).clamp(0.05, 0.95);
+            return;
+        }
+
         let pressed = pressed_keys(ctx);
 
         let toggle_hints = self.action_pressed(Action::ShowHints, &pressed);

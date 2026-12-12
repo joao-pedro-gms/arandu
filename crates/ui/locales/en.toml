@@ -49,7 +49,7 @@ column_modified = "Modified"
 
 empty_dir = "Empty directory"
 error_dir_title = "Cannot open directory"
-splitter_hint = "Drag to resize"
+splitter_hint = "Drag or Ctrl+←/→ to resize panes"
 items_count = "%{count} items"
 selected_count = "%{count} selected"
 

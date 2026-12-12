@@ -1773,13 +1773,19 @@ impl AranduApp {
             panes_rect.max,
         );
 
-        let splitter = ui
-            .interact(
-                splitter_rect,
-                ui.scope_id().with("splitter"),
-                Sense::CLICK | Sense::DRAG,
+        let splitter = ui.interact(
+            splitter_rect,
+            ui.scope_id().with("splitter"),
+            Sense::CLICK | Sense::DRAG,
+        );
+        splitter.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::accesskit::Role::Splitter,
+                true,
+                rust_i18n::t!("splitter_hint"),
             )
-            .on_hover_text(rust_i18n::t!("splitter_hint"));
+        });
+        let splitter = splitter.on_hover_text(rust_i18n::t!("splitter_hint"));
         if splitter.double_clicked() {
             self.split = 0.5;
         }
@@ -3399,6 +3405,32 @@ mod tests {
         harness.key_press(egui::Key::Tab);
         harness.run();
         assert_eq!(harness.state().active_side(), PanelSide::Right);
+    }
+
+    #[test]
+    fn ctrl_arrows_resize_splitter() {
+        let (dir, app) = fixture_app();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 700.0))
+            .build_ui_state(|ui, app: &mut AranduApp| app.show(ui), app);
+        harness.run();
+        let _ = dir;
+
+        let initial = harness.state().split;
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::ArrowRight);
+        harness.run();
+        assert!(
+            harness.state().split > initial,
+            "Ctrl+Direita deveria alargar o painel esquerdo"
+        );
+
+        let widened = harness.state().split;
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::ArrowLeft);
+        harness.run();
+        assert!(
+            harness.state().split < widened,
+            "Ctrl+Esquerda deveria estreitar o painel esquerdo"
+        );
     }
 
     #[test]

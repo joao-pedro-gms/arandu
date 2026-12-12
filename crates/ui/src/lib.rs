@@ -14,8 +14,11 @@
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod panel;
+mod preview;
 mod theme;
 mod util;
+
+use preview::{CsvPreview, PreviewEntry, PreviewKey, PreviewState, build_text_job};
 
 use panel::{PanelSide, TagCache};
 pub use panel::{PanelState, SortOrder, ViewMode};
@@ -30,10 +33,9 @@ use util::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use arandu_config::{
     Action, Config, KeyBinding, Keymap, Modifiers as KeyModifiers, TagsStore, Theme, extension_key,
@@ -45,9 +47,7 @@ use arandu_core::archive::{self, ArchiveFormat};
 use arandu_core::fs::{CoreError, Entry, format_size};
 use arandu_core::hash::{md5_file, sha256_file};
 use arandu_core::ops::{self, Op, OpKind, OpsError, Progress};
-use arandu_core::preview::{
-    PreviewContent, PreviewError, PreviewRequest, UnsupportedReason, hex_row,
-};
+use arandu_core::preview::{PreviewContent, PreviewRequest, UnsupportedReason, hex_row};
 use arandu_core::queue::{OpQueue, QueueEvent, UndoStack};
 use arandu_git::{
     BlameLine, BranchInfo, CommitInfo, DEFAULT_BLAME_LINES, DEFAULT_LOG_LIMIT, FileStatus,
@@ -57,12 +57,8 @@ use arandu_index::{IndexEntry, IndexStore, Indexer, ScanOutcome};
 use arandu_plugin::{PluginContext, PluginManager, default_plugin_dir};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Key, Label, Layout, Modifiers, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextFormat, TextStyle, Ui, UiBuilder, pos2, vec2,
+    ScrollArea, Sense, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, pos2, vec2,
 };
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, ThemeSet};
-use syntect::parsing::SyntaxSet;
-use syntect::util::LinesWithEndings;
 
 /// Nome exibido da aplicação.
 pub const APP_NAME: &str = "Arandu";
@@ -205,111 +201,6 @@ impl Notice {
 struct OpsState {
     current: Option<CurrentOp>,
     notice: Option<Notice>,
-}
-
-/// Chave de cache do preview: caminho + mtime.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PreviewKey {
-    path: PathBuf,
-    modified: SystemTime,
-}
-
-impl PreviewKey {
-    fn for_entry(entry: &Entry) -> Self {
-        Self {
-            path: entry.path.clone(),
-            modified: entry.modified,
-        }
-    }
-}
-
-/// Resultado cacheado de um preview (conteúdo ou erro).
-#[derive(Clone)]
-enum PreviewEntry {
-    Ready(Arc<PreviewContent>),
-    Failed(Arc<String>),
-}
-
-/// Cache LRU simples (mapa + ordem de inserção/uso).
-#[derive(Default)]
-struct PreviewCache {
-    map: HashMap<PreviewKey, PreviewEntry>,
-    order: Vec<PreviewKey>,
-}
-
-impl PreviewCache {
-    fn get(&self, key: &PreviewKey) -> Option<PreviewEntry> {
-        self.map.get(key).cloned()
-    }
-
-    /// Marca a chave como usada recentemente (move para o fim da ordem).
-    fn touch(&mut self, key: &PreviewKey) {
-        if !self.map.contains_key(key) {
-            return;
-        }
-        self.order.retain(|item| item != key);
-        self.order.push(key.clone());
-    }
-
-    fn insert(&mut self, key: PreviewKey, entry: PreviewEntry) {
-        self.touch(&key);
-        self.map.insert(key, entry);
-        while self.order.len() > PREVIEW_CACHE_CAP {
-            let oldest = self.order.remove(0);
-            self.map.remove(&oldest);
-        }
-    }
-}
-
-/// CSV parseado para renderização virtualizada.
-struct CsvPreview {
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
-    /// Havia mais linhas além de [`CSV_MAX_ROWS`].
-    capped: bool,
-}
-
-/// Mensagem enviada pela thread de leitura de preview.
-type PreviewJobMessage = (u64, PreviewKey, Result<PreviewContent, PreviewError>);
-
-/// Estado do painel de preview (F3).
-#[derive(Default)]
-struct PreviewState {
-    /// Painel visível (F3 alterna).
-    visible: bool,
-    cache: PreviewCache,
-    /// Chave cuja leitura está em andamento.
-    pending: Option<PreviewKey>,
-    /// Canal da leitura em background (uma por vez).
-    receiver: Option<Receiver<PreviewJobMessage>>,
-    /// Sinaliza à thread anterior que a requisição foi substituída.
-    cancel: Arc<AtomicBool>,
-    /// Geração da requisição atual (incrementa a cada nova leitura).
-    generation: u64,
-    /// Job de highlight do preview de texto atual.
-    job: Option<(PreviewKey, bool, Arc<egui::text::LayoutJob>)>,
-    /// Textura da imagem/PDF atual.
-    texture: Option<(PreviewKey, egui::TextureHandle)>,
-    /// RGBA decodificado da imagem atual (evita `to_rgba8()` por frame).
-    image: Option<(PreviewKey, Arc<image::RgbaImage>)>,
-    /// CSV já parseado da prévia atual (evita reparse por frame).
-    csv: Option<(PreviewKey, CsvPreview)>,
-    /// Cache de layout/renderização do Markdown.
-    markdown_cache: egui_commonmark::CommonMarkCache,
-    /// Chave renderizada no frame anterior; quando muda, o scroll volta ao topo.
-    scroll_key: Option<PreviewKey>,
-}
-
-/// Conjunto padrão de sintaxes (carregado uma única vez).
-fn syntax_set() -> &'static SyntaxSet {
-    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
-}
-
-/// Temas padrão do syntect (carregados uma única vez).
-fn theme_set() -> &'static ThemeSet {
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    THEMES.get_or_init(ThemeSet::load_defaults)
 }
 
 /// Diálogo de renomeação.
@@ -6016,74 +5907,6 @@ fn csv_cell(ui: &mut Ui, field: &str, strong: bool, color: Color32) {
         Label::new(rich).truncate().sense(Sense::hover()),
     );
     response.on_hover_text(field);
-}
-
-/// Constrói o `LayoutJob` com syntax highlight (ou monospace puro).
-///
-/// Limitado a [`MAX_HIGHLIGHT_LINES`] para manter o frame barato.
-fn build_text_job(
-    text: &str,
-    syntax_name: Option<&str>,
-    dark: bool,
-    text_color: Color32,
-) -> egui::text::LayoutJob {
-    let base = TextFormat {
-        font_id: FontId::monospace(12.0),
-        color: text_color,
-        ..Default::default()
-    };
-
-    let syntaxes = syntax_set();
-    let syntax = syntax_name.and_then(|name| syntaxes.find_syntax_by_extension(name));
-    let Some(syntax) = syntax else {
-        return plain_text_job(text, base);
-    };
-
-    let themes = theme_set();
-    let theme_name = if dark {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    };
-    let Some(theme) = themes.themes.get(theme_name) else {
-        return plain_text_job(text, base);
-    };
-
-    let mut job = egui::text::LayoutJob::default();
-    let mut highlighter = HighlightLines::new(syntax, theme);
-    for line in LinesWithEndings::from(text).take(MAX_HIGHLIGHT_LINES) {
-        match highlighter.highlight_line(line, syntaxes) {
-            Ok(ranges) => {
-                for (style, piece) in ranges {
-                    job.append(
-                        piece,
-                        0.0,
-                        TextFormat {
-                            font_id: FontId::monospace(12.0),
-                            color: Color32::from_rgb(
-                                style.foreground.r,
-                                style.foreground.g,
-                                style.foreground.b,
-                            ),
-                            italics: style.font_style.contains(FontStyle::ITALIC),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            Err(_) => job.append(line, 0.0, base.clone()),
-        }
-    }
-    job
-}
-
-fn plain_text_job(text: &str, format: TextFormat) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    for line in text.lines().take(MAX_HIGHLIGHT_LINES) {
-        job.append(line, 0.0, format.clone());
-        job.append("\n", 0.0, format.clone());
-    }
-    job
 }
 
 fn draw_empty(ui: &mut Ui, visuals: &egui::Visuals) {

@@ -108,7 +108,7 @@ impl Indexer {
     /// manda a UX do quick-open: um diretório ilegível não deve interromper o
     /// índice inteiro. `cancel` é consultado a cada entrada.
     pub fn scan(&self, root: &Path, cancel: &AtomicBool) -> Vec<IndexEntry> {
-        self.scan_result(root, cancel).unwrap_or_default()
+        self.scan_outcome(root, cancel, |_| {}).entries
     }
 
     /// Como [`Indexer::scan`], mas propaga erros da raiz.
@@ -117,44 +117,48 @@ impl Indexer {
         root: &Path,
         cancel: &AtomicBool,
     ) -> Result<Vec<IndexEntry>, IndexError> {
-        let metadata = fs::metadata(root).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                IndexError::InvalidRoot {
-                    path: root.to_path_buf(),
-                }
-            } else {
-                IndexError::Io {
-                    path: root.to_path_buf(),
-                    source,
-                }
-            }
-        })?;
-        if !metadata.is_dir() {
-            return Err(IndexError::NotDirectory {
-                path: root.to_path_buf(),
-            });
+        let outcome = self.scan_outcome(root, cancel, |_| {});
+        match outcome.root_error {
+            Some(error) => Err(error),
+            None => Ok(outcome.entries),
         }
-
-        Ok(self.scan_with_progress(root, cancel, |_| {}))
     }
 
     /// Percorre `root` chamando `on_progress` a cada lote de entradas.
     ///
     /// O callback recebe o total acumulado e é útil para a UI mostrar
     /// "indexando…" com contagem enquanto o scan roda em background.
+    /// Raiz inválida resulta em índice vazio, como em [`Indexer::scan`];
+    /// prefira [`Indexer::scan_outcome`] quando o chamador precisa
+    /// distinguir truncamento/cancelamento/erro de raiz.
     pub fn scan_with_progress(
         &self,
         root: &Path,
         cancel: &AtomicBool,
-        mut on_progress: impl FnMut(usize),
+        on_progress: impl FnMut(usize),
     ) -> Vec<IndexEntry> {
+        self.scan_outcome(root, cancel, on_progress).entries
+    }
+
+    /// Percorre `root` como [`Indexer::scan_with_progress`], devolvendo um
+    /// [`ScanOutcome`] que distingue scan completo, truncamento pelo teto de
+    /// entradas, cancelamento e erro de raiz. Erros de permissão em
+    /// subdiretórios seguem silenciosos (não são erro de raiz).
+    pub fn scan_outcome(
+        &self,
+        root: &Path,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(usize),
+    ) -> ScanOutcome {
         let mut entries = Vec::new();
         on_progress(0);
-        // Valida a raiz (a assinatura infallible não propaga IndexError:
-        // raiz inválida resulta em índice vazio, como em `scan`).
-        match fs::metadata(root) {
-            Ok(metadata) if metadata.is_dir() => {}
-            _ => return entries,
+        if let Err(error) = validate_root(root) {
+            return ScanOutcome {
+                entries,
+                truncated: false,
+                cancelled: false,
+                root_error: Some(error),
+            };
         }
 
         let walker = WalkDir::new(root)
@@ -162,8 +166,15 @@ impl Indexer {
             .into_iter()
             .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry.file_name()));
 
+        let mut truncated = false;
+        let mut cancelled = false;
         for item in walker {
-            if cancel.load(Ordering::Relaxed) || entries.len() >= self.max_entries {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            if entries.len() >= self.max_entries {
+                truncated = true;
                 break;
             }
             let Ok(item) = item else {
@@ -199,8 +210,52 @@ impl Indexer {
         }
 
         on_progress(entries.len());
-        entries
+        ScanOutcome {
+            entries,
+            truncated,
+            cancelled,
+            root_error: None,
+        }
     }
+}
+
+/// Valida a raiz do scan (existe e é diretório).
+fn validate_root(root: &Path) -> Result<(), IndexError> {
+    let metadata = fs::metadata(root).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            IndexError::InvalidRoot {
+                path: root.to_path_buf(),
+            }
+        } else {
+            IndexError::Io {
+                path: root.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    if !metadata.is_dir() {
+        return Err(IndexError::NotDirectory {
+            path: root.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Resultado completo de um scan: distingue fim natural, truncamento pelo
+/// teto de entradas, cancelamento pelo chamador e erro de raiz — casos que
+/// as assinaturas `Vec`-only ([`Indexer::scan`]) não conseguem expressar.
+#[derive(Debug)]
+pub struct ScanOutcome {
+    /// Entradas coletadas (parcial quando truncado/cancelado, vazia quando
+    /// `root_error` está presente).
+    pub entries: Vec<IndexEntry>,
+    /// `true` quando o scan parou por atingir `max_entries` havendo
+    /// potencialmente mais entradas não visitadas.
+    pub truncated: bool,
+    /// `true` quando o scan parou porque o flag de cancelamento foi setado.
+    pub cancelled: bool,
+    /// Erro de raiz (inexistente/não-diretório/I/O), quando houve.
+    pub root_error: Option<IndexError>,
 }
 
 /// Nome oculto no estilo Unix (começa com `.`).
@@ -339,9 +394,14 @@ fn score_text(query: &[char], text: &str) -> Option<u32> {
 }
 
 /// Índice em memória compartilhável entre a UI e threads de background.
+///
+/// O conteúdo vive num `Arc<Vec<_>>` trocado sob mutex: `update` só troca o
+/// ponteiro (custo constante, sem clonar entradas) e `search` clona o `Arc`,
+/// solta o lock e pontua sobre o snapshot — escritores nunca esperam um
+/// scoring terminar, e cada busca vê uma geração consistente do índice.
 #[derive(Clone, Default)]
 pub struct IndexStore {
-    entries: Arc<Mutex<Vec<IndexEntry>>>,
+    entries: Arc<Mutex<Arc<Vec<IndexEntry>>>>,
 }
 
 impl std::fmt::Debug for IndexStore {
@@ -365,7 +425,16 @@ impl IndexStore {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = entries;
+        *guard = Arc::new(entries);
+    }
+
+    /// Snapshot consistente do conteúdo atual (custo constante).
+    fn snapshot(&self) -> Arc<Vec<IndexEntry>> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(&guard)
     }
 
     /// Quantidade de entradas indexadas.
@@ -395,12 +464,11 @@ impl IndexStore {
         let matcher = FuzzyMatcher::new();
         // Query em minúsculas UMA vez por busca (não por entrada/texto).
         let lowered: Vec<char> = query.to_lowercase().chars().collect();
-        let guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Snapshot: o lock é solto antes do scoring (que é o trabalho caro);
+        // um update concorrente não espera a busca terminar.
+        let snapshot = self.snapshot();
 
-        let mut scored: Vec<(u32, &IndexEntry)> = guard
+        let mut scored: Vec<(u32, &IndexEntry)> = snapshot
             .iter()
             .filter_map(|entry| {
                 matcher
@@ -671,5 +739,90 @@ mod tests {
         let results = store.search("", 5);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 0);
+    }
+
+    #[test]
+    fn scan_outcome_reports_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for index in 0..10 {
+            fs::write(dir.path().join(format!("arquivo-{index}.txt")), b"x").expect("arquivo");
+        }
+
+        let outcome =
+            Indexer::with_limit(3).scan_outcome(dir.path(), &AtomicBool::new(false), |_| {});
+
+        assert!(outcome.truncated, "teto atingido deve marcar truncated");
+        assert!(!outcome.cancelled);
+        assert!(outcome.root_error.is_none());
+        assert_eq!(outcome.entries.len(), 3);
+    }
+
+    #[test]
+    fn scan_outcome_reports_cancellation_and_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("arquivo.txt"), b"x").expect("arquivo");
+
+        let cancelled = Indexer::new().scan_outcome(dir.path(), &AtomicBool::new(true), |_| {});
+        assert!(cancelled.cancelled);
+        assert!(!cancelled.truncated);
+        assert!(cancelled.entries.is_empty());
+
+        let complete = Indexer::new().scan_outcome(dir.path(), &AtomicBool::new(false), |_| {});
+        assert!(!complete.cancelled);
+        assert!(!complete.truncated);
+        assert!(complete.root_error.is_none());
+        assert_eq!(complete.entries.len(), 1);
+    }
+
+    #[test]
+    fn scan_outcome_reports_root_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nao-existe");
+
+        let outcome = Indexer::new().scan_outcome(&missing, &AtomicBool::new(false), |_| {});
+
+        assert!(matches!(
+            outcome.root_error,
+            Some(IndexError::InvalidRoot { .. })
+        ));
+        assert!(outcome.entries.is_empty());
+        assert!(!outcome.truncated && !outcome.cancelled);
+    }
+
+    #[test]
+    fn search_uses_consistent_snapshot_under_concurrent_updates() {
+        // Gerações alternam conjuntos disjuntos; uma busca nunca deve misturar
+        // entradas de duas gerações (snapshot Arc) nem travar/panicar.
+        let store = IndexStore::new();
+        let generation = |prefix: &str| -> Vec<IndexEntry> {
+            (0..20)
+                .map(|i| {
+                    entry(
+                        &format!("{prefix}-{i}.txt"),
+                        &format!("/tmp/{prefix}-{i}.txt"),
+                    )
+                })
+                .collect()
+        };
+        store.update(generation("alpha"));
+
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for round in 0..200 {
+                    store.update(generation(if round % 2 == 0 { "beta" } else { "alpha" }));
+                }
+            })
+        };
+
+        for _ in 0..200 {
+            let results = store.search("alpha", 50);
+            assert!(
+                results.iter().all(|(_, e)| e.name.starts_with("alpha")),
+                "snapshot misturou gerações: {:?}",
+                results.iter().map(|(_, e)| &e.name).collect::<Vec<_>>()
+            );
+        }
+        writer.join().expect("thread escritora termina");
     }
 }

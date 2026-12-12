@@ -12,7 +12,4 @@ pub enum PluginError {
     /// Comando não registrado por nenhum plugin válido.
     #[error("comando de plugin desconhecido: {0}")]
     UnknownCommand(String),
-    /// Não foi possível resolver o diretório de configuração do usuário.
-    #[error("diretório de plugins indisponível")]
-    NoPluginDir,
 }

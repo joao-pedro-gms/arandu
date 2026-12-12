@@ -21,7 +21,9 @@ pub use error::PluginError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, LuaOptions, StdLib, Table, VmState};
 
@@ -30,6 +32,12 @@ use mlua::{Function, Lua, LuaOptions, StdLib, Table, VmState};
 const MAX_INTERRUPTS: u64 = 5_000_000;
 /// Limite de memória por estado Lua (64 MiB).
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// Máximo de plugins carregados por diretório.
+const MAX_PLUGINS: usize = 100;
+/// Tamanho máximo de um arquivo de plugin (1 MiB).
+const MAX_PLUGIN_SIZE: u64 = 1024 * 1024;
+/// Tempo máximo (wall-clock) por carga/execução de plugin.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
 
 /// Contexto entregue a um comando de plugin no momento da execução.
 #[derive(Debug, Clone, Default)]
@@ -53,6 +61,7 @@ struct Plugin {
     commands: HashMap<String, Function>,
     /// Contador de interrupções do estado atual; zerado antes de cada execução.
     interrupts: Arc<AtomicU64>,
+    deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Gerenciador de plugins carregados.
@@ -115,11 +124,36 @@ impl PluginManager {
             .collect();
         files.sort();
 
-        for file in files {
+        for (position, file) in files.into_iter().enumerate() {
             let name = file
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| file.display().to_string());
+            if position >= MAX_PLUGINS {
+                manager.errors.push((
+                    name,
+                    PluginError::Io(std::io::Error::other(format!(
+                        "plugin ignorado: limite de {MAX_PLUGINS} plugins excedido"
+                    ))),
+                ));
+                continue;
+            }
+            match std::fs::metadata(&file) {
+                Ok(metadata) if metadata.len() > MAX_PLUGIN_SIZE => {
+                    manager.errors.push((
+                        name,
+                        PluginError::Io(std::io::Error::other(format!(
+                            "plugin ignorado: arquivo maior que {MAX_PLUGIN_SIZE} bytes"
+                        ))),
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    manager.errors.push((name, PluginError::Io(error)));
+                    continue;
+                }
+            }
             match Plugin::load(&name, &file) {
                 Ok(plugin) => manager.insert(plugin),
                 Err(error) => manager.errors.push((name, error)),
@@ -131,7 +165,14 @@ impl PluginManager {
     fn insert(&mut self, plugin: Plugin) {
         let index = self.plugins.len();
         for name in plugin.commands.keys() {
-            self.command_index.insert(name.clone(), index);
+            if self.command_index.insert(name.clone(), index).is_some() {
+                self.errors.push((
+                    name.clone(),
+                    PluginError::Io(std::io::Error::other(format!(
+                        "comando `{name}` registrado mais de uma vez; o último registro vence"
+                    ))),
+                ));
+            }
         }
         self.plugins.push(plugin);
     }
@@ -159,8 +200,12 @@ impl PluginManager {
             .ok_or_else(|| PluginError::UnknownCommand(name.to_owned()))?;
 
         self.output.clear();
-        plugin.run(callback, ctx)?;
-        self.output = plugin.output()?;
+        let result = plugin.run(callback, ctx);
+        // Colhe a saída mesmo quando o comando falha (notify antes do erro).
+        if let Ok(output) = plugin.output() {
+            self.output = output;
+        }
+        result?;
         Ok(())
     }
 
@@ -180,27 +225,50 @@ impl Plugin {
     fn load(name: &str, path: &Path) -> Result<Self, PluginError> {
         let source = std::fs::read_to_string(path)?;
 
-        // O backend Luau não possui `io`/`package`; restam `os` e `debug` para
-        // excluir do conjunto seguro (XOR remove as flags, todas ligadas em
-        // `ALL_SAFE`).
-        let libs = StdLib::ALL_SAFE ^ (StdLib::OS | StdLib::DEBUG);
+        // Allowlist explícita: nunca derivar de `ALL_SAFE` (que pode crescer
+        // e incluir libs perigosas em updates do mlua).
+        let libs = StdLib::STRING
+            | StdLib::TABLE
+            | StdLib::MATH
+            | StdLib::COROUTINE
+            | StdLib::UTF8
+            | StdLib::BIT
+            | StdLib::BUFFER;
         let lua = Lua::new_with(libs, LuaOptions::default())?;
         lua.set_memory_limit(MEMORY_LIMIT)?;
+        // Defesa em profundidade: zera globals perigosos mesmo se o backend
+        // os tiver criado por padrão.
+        for global in ["package", "require", "os", "io", "debug"] {
+            let _ = lua.globals().set(global, mlua::Nil);
+        }
 
         // Aborta o plugin se ele ultrapassar o orçamento de execução. O
         // `set_interrupt` do Luau é chamado em cada chamada de função e
         // iteração de laço, o que cobre tanto scripts infinitos no topo
         // (`ensure_plugins`) quanto dentro de comandos.
         let interrupts = Arc::new(AtomicU64::new(0));
+        let deadline: Arc<Mutex<Option<Instant>>> =
+            Arc::new(Mutex::new(Some(Instant::now() + TIME_LIMIT)));
         let counter = Arc::clone(&interrupts);
+        let deadline_hook = Arc::clone(&deadline);
         lua.set_interrupt(move |_| {
-            if counter.fetch_add(1, Ordering::Relaxed) + 1 > MAX_INTERRUPTS {
-                Err(mlua::Error::runtime(
+            let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if count > MAX_INTERRUPTS {
+                return Err(mlua::Error::runtime(
                     "plugin excedeu limite de execução (possível laço infinito)",
-                ))
-            } else {
-                Ok(VmState::Continue)
+                ));
             }
+            if count.is_multiple_of(1_000)
+                && deadline_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some_and(|end| Instant::now() >= end)
+            {
+                return Err(mlua::Error::runtime(
+                    "plugin excedeu limite de tempo (possível laço infinito)",
+                ));
+            }
+            Ok(VmState::Continue)
         });
 
         lua.set_named_registry_value("arandu.commands", lua.create_table()?)?;
@@ -248,6 +316,9 @@ impl Plugin {
         lua.globals().set("arandu", arandu)?;
 
         interrupts.store(0, Ordering::Relaxed);
+        *deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now() + TIME_LIMIT);
         lua.load(&source).set_name(name).exec()?;
 
         let registered: Table = lua.named_registry_value("arandu.commands")?;
@@ -261,6 +332,7 @@ impl Plugin {
             lua,
             commands,
             interrupts,
+            deadline,
         })
     }
 
@@ -286,6 +358,10 @@ impl Plugin {
         self.set_context(ctx)?;
         let context: Table = self.lua.named_registry_value("arandu.ctx")?;
         self.interrupts.store(0, Ordering::Relaxed);
+        *self
+            .deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now() + TIME_LIMIT);
         callback.call::<()>(context)?;
         Ok(())
     }
@@ -449,6 +525,96 @@ mod tests {
             "erro inesperado: {:?}",
             manager.errors[0].1
         );
+    }
+
+    #[test]
+    fn sandbox_hides_package_require_os_io_debug() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        write_plugin(
+            dir.path(),
+            "sandbox.lua",
+            r#"
+            assert(package == nil, "package exposto")
+            assert(require == nil, "require exposto")
+            assert(os == nil, "os exposto")
+            assert(io == nil, "io exposto")
+            assert(debug == nil, "debug exposto")
+            arandu.register_command("ok_sandbox", function()
+                local ok = pcall(function() return require("anything") end)
+                assert(not ok, "require deveria falhar")
+            end)
+            "#,
+        );
+        let mut manager = PluginManager::load_dir(dir.path());
+        assert!(manager.errors.is_empty(), "erros: {:?}", manager.errors);
+        manager
+            .run_command("ok_sandbox", &PluginContext::default())
+            .expect("comando sandbox deve rodar");
+    }
+
+    #[test]
+    fn oversized_plugin_is_skipped_and_recorded() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        let big = "--".to_string() + &"x".repeat(super::MAX_PLUGIN_SIZE as usize + 1);
+        write_plugin(dir.path(), "grande.lua", &big);
+        write_plugin(
+            dir.path(),
+            "valido.lua",
+            r#"arandu.register_command("ok", function() end)"#,
+        );
+        let manager = PluginManager::load_dir(dir.path());
+        assert_eq!(manager.commands(), vec!["ok".to_owned()]);
+        assert!(
+            manager.errors.iter().any(|(name, _)| name == "grande"),
+            "erros: {:?}",
+            manager.errors
+        );
+    }
+
+    #[test]
+    fn duplicate_command_records_warning_and_last_wins() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        write_plugin(
+            dir.path(),
+            "a.lua",
+            r#"arandu.register_command("dup", function() arandu.notify("a") end)"#,
+        );
+        write_plugin(
+            dir.path(),
+            "b.lua",
+            r#"arandu.register_command("dup", function() arandu.notify("b") end)"#,
+        );
+        let mut manager = PluginManager::load_dir(dir.path());
+        assert!(
+            manager.errors.iter().any(|(name, _)| name == "dup"),
+            "erros: {:?}",
+            manager.errors
+        );
+        manager
+            .run_command("dup", &PluginContext::default())
+            .expect("executa dup");
+        assert_eq!(manager.output(), &["b".to_owned()]);
+    }
+
+    #[test]
+    fn output_is_harvested_when_command_fails() {
+        let dir = tempfile::tempdir().expect("cria diretório temporário");
+        write_plugin(
+            dir.path(),
+            "falha.lua",
+            r#"arandu.register_command("falha", function()
+                   arandu.notify("antes do erro")
+                   error("boom")
+               end)"#,
+        );
+        let mut manager = PluginManager::load_dir(dir.path());
+        assert!(manager.errors.is_empty(), "erros: {:?}", manager.errors);
+        assert!(
+            manager
+                .run_command("falha", &PluginContext::default())
+                .is_err()
+        );
+        assert_eq!(manager.output(), &["antes do erro".to_owned()]);
     }
 
     #[test]

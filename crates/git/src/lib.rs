@@ -24,7 +24,7 @@
 //!   repositórios gigantes o valor pode ser saturado; isso é documentado na
 //!   struct [`GitStatus`].
 //! - A identidade do commit vem de `user.name`/`user.email` (via gix). Se
-//!   ausente, usamos `Arandu <arandu@localhost>`, como combinado.
+//!   ausente, o commit é recusado com erro (nunca usamos identidade inventada).
 //! - O log é um walk first-DFS a partir de `HEAD` (primeiro pai primeiro),
 //!   limitado por [`DEFAULT_LOG_LIMIT`]. O grafo ASCII é uma aproximação
 //!   determinística de `git log --graph --oneline`: uma linha por commit,
@@ -47,7 +47,7 @@
 //!   (o mesmo que `git log --date=local` mostraria para o autor).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,10 +64,6 @@ pub const DEFAULT_LOG_LIMIT: usize = 500;
 
 /// Limite padrão de linhas anotadas por [`Repo::blame_file`].
 pub const DEFAULT_BLAME_LINES: usize = 2_000;
-
-/// Identidade usada quando o repositório não tem `user.name`/`user.email`.
-const FALLBACK_NAME: &str = "Arandu";
-const FALLBACK_EMAIL: &str = "arandu@localhost";
 
 /// Erros da integração Git.
 #[derive(Debug, thiserror::Error)]
@@ -218,6 +214,8 @@ pub struct BranchInfo {
 pub struct StashInfo {
     /// Id curto (8 caracteres hexadecimais) do commit de stash.
     pub id: String,
+    /// Id completo (40 caracteres hexadecimais) do commit de stash.
+    pub full_id: String,
     /// Mensagem descritiva (`git stash list`).
     pub message: String,
     /// Data em `YYYY-MM-DD HH:MM`.
@@ -243,6 +241,7 @@ impl Repo {
     pub fn discover(path: &Path) -> Option<Repo> {
         let inner = gix::discover(path).ok()?;
         let root = inner.workdir()?.to_path_buf();
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
         Some(Repo { inner, root })
     }
 
@@ -333,7 +332,17 @@ impl Repo {
 
         for path in paths {
             let rela = self.rela_path(path)?;
-            let worktree_path = self.root.join(path);
+            if has_df_conflict(
+                rela.as_slice(),
+                &index
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.path(&index).to_vec())
+                    .collect::<Vec<_>>(),
+            ) {
+                return Err(GitError::InvalidPath(path.clone()));
+            }
+            let worktree_path = self.root.join(to_path(rela.as_bstr()));
 
             match std::fs::symlink_metadata(&worktree_path) {
                 Ok(metadata) if metadata.is_dir() => {
@@ -346,6 +355,8 @@ impl Repo {
                             target.to_string_lossy().into_owned().into_bytes(),
                             IndexMode::SYMLINK,
                         )
+                    } else if !metadata.file_type().is_file() {
+                        return Err(GitError::InvalidPath(path.clone()));
                     } else {
                         let executable = is_executable(&metadata);
                         let mode = if executable {
@@ -391,6 +402,15 @@ impl Repo {
             let rela = self.rela_path(path)?;
             match head.get(rela.as_slice()) {
                 Some((id, mode)) => {
+                    let mut existing: Vec<Vec<u8>> = index
+                        .entries()
+                        .iter()
+                        .map(|entry| entry.path(&index).to_vec())
+                        .collect();
+                    existing.extend(head.keys().cloned());
+                    if has_df_conflict(rela.as_slice(), &existing) {
+                        return Err(GitError::InvalidPath(path.clone()));
+                    }
                     if let Some(entry) = index.entry_mut_by_path_and_stage(
                         rela.as_bstr(),
                         gix::index::entry::Stage::Unconflicted,
@@ -429,9 +449,20 @@ impl Repo {
         }
 
         let index = self.load_index()?;
-        let tree = self.write_tree_from_index(&index)?;
-
+        if index
+            .entries()
+            .iter()
+            .any(|entry| entry.stage() != gix::index::entry::Stage::Unconflicted)
+        {
+            return Err(GitError::Gix(
+                "index possui entradas em conflito (stages não resolvidos); resolva os conflitos antes de commitar".into(),
+            ));
+        }
         let mut head = self.inner.head().map_err(gix_err)?;
+        if head.is_unborn() && index.entries().is_empty() {
+            return Err(GitError::NothingStaged);
+        }
+        let tree = self.write_tree_from_index(&index)?;
         let parents: Vec<gix::ObjectId> = if head.is_unborn() {
             Vec::new()
         } else {
@@ -442,7 +473,7 @@ impl Repo {
             vec![head_commit.id().detach()]
         };
 
-        let (name, email) = self.identity();
+        let (name, email) = self.identity()?;
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -615,10 +646,7 @@ impl Repo {
     /// modificadas; arquivos não rastreados não bloqueiam a troca (como no
     /// `git checkout`, eles permanecem no worktree).
     pub fn checkout(&self, name: &str) -> Result<(), GitError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(GitError::BranchNotFound(name.to_string()));
-        }
+        let name = validate_branch_name(name)?;
         if self
             .inner
             .head()
@@ -648,15 +676,36 @@ impl Repo {
         let tree_id = commit.tree_id().map_err(gix_err)?.detach();
 
         let old_index = self.load_index()?;
-        let old_paths: Vec<PathBuf> = old_index
+        let mut old_paths = Vec::new();
+        for path in old_index
             .entries_with_paths_by_filter_map(|path, _| Some(to_path(path)))
             .map(|(_, path)| path)
-            .collect();
+        {
+            old_paths.push(self.validate_index_path(&path)?);
+        }
         let mut index = self.inner.index_from_tree(&tree_id).map_err(gix_err)?;
-        let new_paths: HashSet<PathBuf> = index
+        let mut new_paths: HashSet<PathBuf> = HashSet::new();
+        for path in index
             .entries_with_paths_by_filter_map(|path, _| Some(to_path(path)))
             .map(|(_, path)| path)
-            .collect();
+        {
+            new_paths.insert(self.validate_index_path(&path)?);
+        }
+
+        // Arquivos não rastreados que colidem com a árvore de destino seriam
+        // sobrescritos pelo checkout: recusar antes de qualquer mutação.
+        for untracked in &status.untracked {
+            let untracked_norm = untracked.path.to_string_lossy().replace('\\', "/");
+            for new_path in &new_paths {
+                let new_norm = new_path.to_string_lossy().replace('\\', "/");
+                if untracked_norm == new_norm
+                    || new_norm.starts_with(&format!("{untracked_norm}/"))
+                    || untracked_norm.starts_with(&format!("{new_norm}/"))
+                {
+                    return Err(GitError::DirtyWorktree);
+                }
+            }
+        }
 
         // Arquivos rastreados que não existem na árvore de destino precisam
         // sair do disco: o checkout de baixo nível só escreve o que está no
@@ -758,10 +807,7 @@ impl Repo {
     /// `HEAD`; a exclusão de branches com commits não mesclados é permitida
     /// (equivalente a `git branch -D`), pois a interface pede confirmação.
     pub fn delete_branch(&self, name: &str) -> Result<(), GitError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(GitError::BranchNotFound(name.to_string()));
-        }
+        let name = validate_branch_name(name)?;
         let current = self
             .inner
             .head()
@@ -808,6 +854,7 @@ impl Repo {
             }
             stashes.push(StashInfo {
                 id: hash.chars().take(8).collect(),
+                full_id: hash.to_string(),
                 message: message.to_string(),
                 time: date.chars().take(16).collect(),
             });
@@ -841,10 +888,16 @@ impl Repo {
             return Err(GitError::StashNotFound(id.to_string()));
         }
         let stashes = self.stashes()?;
-        let index = stashes
-            .iter()
-            .position(|stash| stash.id == id || stash.id.starts_with(id))
-            .ok_or_else(|| GitError::StashNotFound(id.to_string()))?;
+        let index = resolve_stash_index(&stashes, id)?;
+        let full_id = stashes[index].full_id.clone();
+        // Re-listar imediatamente antes do pop: a pilha pode ter mudado entre
+        // a resolução e a reaplicação.
+        let relisted = self.stashes()?;
+        if relisted.get(index).map(|stash| stash.full_id.as_str()) != Some(full_id.as_str()) {
+            return Err(GitError::Gix(
+                "a pilha de stash mudou durante a operação; tente novamente".into(),
+            ));
+        }
         let reference = format!("stash@{{{index}}}");
         self.run_git(&["stash", "pop", &reference])?;
         Ok(())
@@ -855,9 +908,14 @@ impl Repo {
         let output = Command::new("git")
             .arg("-C")
             .arg(&self.root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(args)
             .output()
-            .map_err(|error| GitError::Gix(format!("não foi possível executar git: {error}")))?;
+            .map_err(GitError::Io)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(GitError::Gix(format!(
@@ -893,10 +951,24 @@ impl Repo {
     fn load_index(&self) -> Result<gix::index::File, GitError> {
         match self.inner.open_index() {
             Ok(index) => Ok(index),
-            Err(_) => Ok(gix::index::File::from_state(
-                gix::index::State::new(self.inner.object_hash()),
-                self.inner.index_path(),
-            )),
+            Err(error) => {
+                let index_path = self.inner.index_path();
+                let absent = match std::fs::symlink_metadata(&index_path) {
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                    Ok(_) => false,
+                };
+                if absent {
+                    Ok(gix::index::File::from_state(
+                        gix::index::State::new(self.inner.object_hash()),
+                        index_path,
+                    ))
+                } else {
+                    Err(GitError::Gix(format!(
+                        "não foi possível abrir o index em {}: {error}",
+                        index_path.display()
+                    )))
+                }
+            }
         }
     }
 
@@ -913,37 +985,81 @@ impl Repo {
         let relative = path
             .strip_prefix(&self.root)
             .map_err(|_| GitError::PathOutsideRepository(path.to_path_buf()))?;
-        let normalized = relative.to_string_lossy().replace('\\', "/");
-        if normalized.is_empty() || normalized == "." {
-            return Err(GitError::InvalidPath(path.to_path_buf()));
-        }
+        let normalized = self.normalize_relative(relative, path)?;
+        self.ensure_parent_under_root(&self.root.join(&normalized))
+            .map_err(|_| GitError::PathOutsideRepository(path.to_path_buf()))?;
+        let normalized = normalized.to_string_lossy().replace('\\', "/");
         Ok(BString::from(normalized))
     }
 
-    fn identity(&self) -> (String, String) {
+    /// Normaliza um caminho relativo rejeitando componentes que escapam da
+    /// raiz (`..`, raiz absoluta ou prefixo de volume).
+    fn normalize_relative(&self, relative: &Path, original: &Path) -> Result<PathBuf, GitError> {
+        let mut normalized = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => normalized.push(part),
+                Component::CurDir => {}
+                _ => return Err(GitError::InvalidPath(original.to_path_buf())),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            return Err(GitError::InvalidPath(original.to_path_buf()));
+        }
+        Ok(normalized)
+    }
+
+    /// Valida um caminho vindo de um index (checkout): rejeita escapes e
+    /// diretórios-pai symlinkados que apontam para fora do worktree.
+    fn validate_index_path(&self, rela: &Path) -> Result<PathBuf, GitError> {
+        let normalized = self.normalize_relative(rela, rela)?;
+        self.ensure_parent_under_root(&self.root.join(&normalized))?;
+        Ok(normalized)
+    }
+
+    /// Resolve o pai do candidato (seguindo symlinks do ancestral existente
+    /// mais próximo) e exige que o resultado fique sob a raiz canônica.
+    fn ensure_parent_under_root(&self, candidate: &Path) -> Result<(), GitError> {
+        let canonical_root =
+            std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let parent = candidate.parent().unwrap_or(candidate);
+        let mut ancestor: &Path = parent;
+        loop {
+            if let Ok(resolved_ancestor) = std::fs::canonicalize(ancestor) {
+                let suffix = parent.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                let resolved = resolved_ancestor.join(suffix);
+                if resolved == canonical_root || resolved.starts_with(&canonical_root) {
+                    return Ok(());
+                }
+                return Err(GitError::PathOutsideRepository(candidate.to_path_buf()));
+            }
+            match ancestor.parent() {
+                Some(next) => ancestor = next,
+                None => {
+                    return Err(GitError::PathOutsideRepository(candidate.to_path_buf()));
+                }
+            }
+        }
+    }
+
+    fn identity(&self) -> Result<(String, String), GitError> {
         let author = self.inner.author().and_then(Result::ok);
         let committer = self.inner.committer().and_then(Result::ok);
         let signature = committer.or(author);
 
-        match signature {
-            Some(signature) => {
-                let name = signature.name.to_str_lossy().trim().to_string();
-                let email = signature.email.to_str_lossy().trim().to_string();
-                (
-                    if name.is_empty() {
-                        FALLBACK_NAME.to_string()
-                    } else {
-                        name
-                    },
-                    if email.is_empty() {
-                        FALLBACK_EMAIL.to_string()
-                    } else {
-                        email
-                    },
-                )
-            }
-            None => (FALLBACK_NAME.to_string(), FALLBACK_EMAIL.to_string()),
+        let Some(signature) = signature else {
+            return Err(GitError::Gix(
+                "identidade git ausente: configure user.name e user.email".into(),
+            ));
+        };
+        let name = signature.name.to_str_lossy().trim().to_string();
+        let email = signature.email.to_str_lossy().trim().to_string();
+        if name.is_empty() || email.is_empty() {
+            return Err(GitError::Gix(
+                "identidade git ausente: configure user.name e user.email".into(),
+            ));
         }
+        Ok((name, email))
     }
 
     fn upstream_name(&self) -> Option<String> {
@@ -1204,24 +1320,67 @@ fn to_path(path: &BStr) -> PathBuf {
 /// regras de `git check-ref-format`.
 fn validate_branch_name(name: &str) -> Result<&str, GitError> {
     let name = name.trim();
+    let component_invalid = name.split('/').any(|component| {
+        component.is_empty() || component.starts_with('.') || component.ends_with(".lock")
+    });
     let invalid = name.is_empty()
         || name == "HEAD"
+        || name == "@"
+        || name == "."
+        || name == ".."
+        || name.starts_with('/')
         || name.starts_with('-')
         || name.ends_with('/')
         || name.ends_with('.')
-        || name.ends_with(".lock")
+        || component_invalid
         || name.contains("..")
         || name.contains("//")
+        || name.contains("@{")
         || name.chars().any(|character| {
-            matches!(
-                character,
-                ' ' | '\t' | '\n' | '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\x7f'
-            )
+            ('\x00'..='\x20').contains(&character)
+                || character == '\x7f'
+                || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         });
     if invalid {
         return Err(GitError::InvalidBranchName(name.to_string()));
     }
     Ok(name)
+}
+
+/// `true` se `rela` conflita com algum caminho existente no sentido
+/// arquivo/diretório (um é prefixo-diretório do outro), ignorando igualdade.
+fn has_df_conflict(rela: &[u8], existing: &[Vec<u8>]) -> bool {
+    existing.iter().any(|path| {
+        let path: &[u8] = path;
+        path != rela
+            && (path.starts_with(rela) && path.get(rela.len()) == Some(&b'/')
+                || rela.starts_with(path) && rela.get(path.len()) == Some(&b'/'))
+    })
+}
+
+/// Resolve um id de stash: match exato (completo ou curto) ou prefixo único
+/// do id completo. Prefixo ambíguo é erro.
+fn resolve_stash_index(stashes: &[StashInfo], id: &str) -> Result<usize, GitError> {
+    if let Some(index) = stashes
+        .iter()
+        .position(|stash| stash.full_id == id || stash.id == id)
+    {
+        return Ok(index);
+    }
+    let matches: Vec<usize> = stashes
+        .iter()
+        .enumerate()
+        .filter(|(_, stash)| stash.full_id.starts_with(id))
+        .map(|(index, _)| index)
+        .collect();
+    match matches.len() {
+        0 => Err(GitError::StashNotFound(id.to_string())),
+        1 => Ok(matches[0]),
+        _ => Err(GitError::Gix(format!(
+            "stash ambíguo: o prefixo {id} corresponde a {} entradas",
+            matches.len()
+        ))),
+    }
 }
 
 fn sort_dedup(entries: &mut Vec<FileEntry>) {
@@ -1307,7 +1466,7 @@ pub fn render_graph(commits: &[CommitInfo]) -> Vec<String> {
 #[cfg(unix)]
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111 != 0
+    metadata.permissions().mode() & 0o100 != 0
 }
 
 #[cfg(not(unix))]
@@ -1773,6 +1932,322 @@ mod tests {
         assert!(matches!(
             repo.stash_pop("deadbeef"),
             Err(GitError::StashNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn load_index_corrompido_stage_erra_e_preserva_bytes() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        fixture.write("outro.txt", "x");
+        let index_path = repo.root().join(".git").join("index");
+        let corrupted = "isto não é um index git válido".as_bytes().to_vec();
+        std::fs::write(&index_path, &corrupted).unwrap();
+        let result = repo.stage(&[repo.root().join("outro.txt")]);
+        assert!(
+            result.is_err(),
+            "stage com index corrompido deveria errar: {result:?}"
+        );
+        assert_eq!(std::fs::read(&index_path).unwrap(), corrupted);
+    }
+
+    #[test]
+    fn commit_recusa_index_com_conflito() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        let mut index = repo.load_index().unwrap();
+        let oid = repo.inner.write_blob(b"x").unwrap().detach();
+        index.dangerously_push_entry(
+            gix::index::entry::Stat::default(),
+            oid,
+            gix::index::entry::Flags::from_stage(gix::index::entry::Stage::Ours),
+            IndexMode::FILE,
+            BStr::new("conflito.txt"),
+        );
+        repo.write_index(&mut index).unwrap();
+        let error = repo.commit("x").unwrap_err();
+        assert!(error.to_string().contains("conflito"), "{error}");
+    }
+
+    #[test]
+    fn commit_unborn_com_index_vazio_eh_nothing_staged() {
+        let fixture = TestRepo::new();
+        let repo = Repo::discover(&fixture.path).unwrap();
+        assert!(matches!(repo.commit("x"), Err(GitError::NothingStaged)));
+    }
+
+    #[test]
+    fn commit_sem_identidade_erra() {
+        let fixture = TestRepo::new();
+        fixture.git(&["config", "--unset", "user.name"]);
+        fixture.git(&["config", "--unset", "user.email"]);
+        fixture.write("novo.txt", "x");
+        let home = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_SYSTEM", "/dev/null");
+        }
+        let repo = Repo::discover(&fixture.path).unwrap();
+        repo.stage(&[repo.root().join("novo.txt")]).unwrap();
+        let result = repo.commit("x");
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("identidade"), "{error}");
+    }
+
+    #[test]
+    fn stage_rejeita_caminho_com_parent_dir() {
+        let fixture = TestRepo::new();
+        let repo = Repo::discover(&fixture.path).unwrap();
+        let outside = repo.root().parent().unwrap().join("fora.txt");
+        assert!(repo.stage(&[outside.join("..").join("fora.txt")]).is_err());
+        let traversal = repo.root().join("../fora.txt");
+        assert!(matches!(
+            repo.stage(std::slice::from_ref(&traversal)),
+            Err(GitError::InvalidPath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_rejeita_subdir_symlinkado_que_escapa_da_raiz() {
+        let fixture = TestRepo::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("segredo.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), fixture.path.join("link")).unwrap();
+        let repo = Repo::discover(&fixture.path).unwrap();
+        let target = repo.root().join("link").join("segredo.txt");
+        assert!(matches!(
+            repo.stage(std::slice::from_ref(&target)),
+            Err(GitError::PathOutsideRepository(_))
+        ));
+    }
+
+    #[test]
+    fn validate_index_path_rejeita_parent_dir_e_absoluto() {
+        let fixture = TestRepo::new();
+        let repo = Repo::discover(&fixture.path).unwrap();
+        assert!(repo.validate_index_path(Path::new("../evil.txt")).is_err());
+        assert!(repo.validate_index_path(Path::new("/etc/passwd")).is_err());
+        assert!(repo.validate_index_path(Path::new("a/../../b")).is_err());
+        assert!(
+            repo.validate_index_path(Path::new("ok/arquivo.txt"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn checkout_com_entrada_craftada_nao_apaga_fora_da_raiz() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        repo.create_branch("feature").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("vitima.txt");
+        std::fs::write(&victim, "não apagar").unwrap();
+        let outside_name = outside
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut index = repo.load_index().unwrap();
+        let oid = repo.inner.write_blob(b"x").unwrap().detach();
+        let crafted = BString::from(format!("../{outside_name}/vitima.txt"));
+        index.dangerously_push_entry(
+            gix::index::entry::Stat::default(),
+            oid,
+            gix::index::entry::Flags::empty(),
+            IndexMode::FILE,
+            crafted.as_bstr(),
+        );
+        repo.write_index(&mut index).unwrap();
+        assert!(repo.checkout("feature").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "não apagar");
+    }
+
+    #[test]
+    fn checkout_recusa_colisao_com_arquivo_nao_rastreado() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        repo.create_branch("feature").unwrap();
+        repo.checkout("feature").unwrap();
+        fixture.write("so-na-feature.txt", "versão da branch");
+        fixture.git(&["add", "."]);
+        fixture.git(&["commit", "-m", "feature"]);
+        repo.checkout("main").unwrap();
+        fixture.write("so-na-feature.txt", "versão local não rastreada");
+        assert!(matches!(
+            repo.checkout("feature"),
+            Err(GitError::DirtyWorktree)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(repo.root().join("so-na-feature.txt")).unwrap(),
+            "versão local não rastreada"
+        );
+        assert_eq!(repo.status().unwrap().branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn stage_alpha_quando_alpha_barra_b_indexado_erra() {
+        let fixture = TestRepo::new();
+        fixture.write("a/b.txt", "b");
+        let repo = Repo::discover(&fixture.path).unwrap();
+        repo.stage(&[repo.root().join("a/b.txt")]).unwrap();
+        let result = repo.stage(&[repo.root().join("a")]);
+        assert!(
+            matches!(result, Err(GitError::InvalidPath(_))),
+            "{result:?}"
+        );
+        let status = repo.status().unwrap();
+        assert_eq!(status.staged[0].path, PathBuf::from("a/b.txt"));
+    }
+
+    #[test]
+    fn unstage_zera_stat_da_entrada() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        fixture.write("arquivo.txt", "versão 2 com tamanho diferente");
+        let path = repo.root().join("arquivo.txt");
+        repo.stage(std::slice::from_ref(&path)).unwrap();
+        repo.unstage(std::slice::from_ref(&path)).unwrap();
+        let index = repo.load_index().unwrap();
+        let entry = index
+            .entries()
+            .iter()
+            .find(|e| e.path(&index).to_str_lossy() == "arquivo.txt")
+            .unwrap();
+        assert_eq!(entry.stat.size, 0);
+        assert_eq!(entry.stat.mtime.secs, 0);
+    }
+
+    #[test]
+    fn stash_pop_por_prefixo_unico_e_ambiguo() {
+        let stashes = vec![
+            StashInfo {
+                id: "aaaa1111".into(),
+                full_id: "aaaa1111".to_string() + &"0".repeat(32),
+                message: "a".into(),
+                time: String::new(),
+            },
+            StashInfo {
+                id: "aaaa2222".into(),
+                full_id: "aaaa2222".to_string() + &"0".repeat(32),
+                message: "b".into(),
+                time: String::new(),
+            },
+            StashInfo {
+                id: "bbbb3333".into(),
+                full_id: "bbbb3333".to_string() + &"0".repeat(32),
+                message: "c".into(),
+                time: String::new(),
+            },
+        ];
+        assert!(matches!(
+            resolve_stash_index(&stashes, "aaaa"),
+            Err(GitError::Gix(_))
+        ));
+        assert_eq!(
+            resolve_stash_index(&stashes, &stashes[0].full_id).unwrap(),
+            0
+        );
+        assert_eq!(resolve_stash_index(&stashes, "bbbb").unwrap(), 2);
+        assert!(matches!(
+            resolve_stash_index(&stashes, "zzzz"),
+            Err(GitError::StashNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn stash_lista_expoe_full_id() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        fixture.write("arquivo.txt", "alterado");
+        repo.stash_push("wip").unwrap();
+        let stashes = repo.stashes().unwrap();
+        assert_eq!(stashes[0].full_id.len(), 40);
+        assert!(stashes[0].full_id.starts_with(&stashes[0].id));
+        repo.stash_pop(&stashes[0].full_id[..12]).unwrap();
+    }
+
+    #[test]
+    fn validate_branch_name_regras_completas() {
+        for invalid in [
+            "", " ", "/main", "main/", "main.", ".main", "a/.b", "a/b.lock", "a.lock", "a@{b}",
+            "@", ".", "..", "a//b", "a/../b", "a\x01b", "a\x7fb", "HEAD", "a b", "a~b", "a^b",
+            "a:b", "a?b", "a*b", "a[b", "a\\b", "-main",
+        ] {
+            assert!(
+                matches!(
+                    validate_branch_name(invalid),
+                    Err(GitError::InvalidBranchName(_))
+                ),
+                "{invalid:?} deveria ser inválido"
+            );
+        }
+        for valid in ["main", "feat/painel-git", "release-1.2", "fix_bug"] {
+            assert!(validate_branch_name(valid).is_ok(), "{valid:?}");
+        }
+    }
+
+    #[test]
+    fn checkout_e_delete_distinguem_nome_invalido_de_inexistente() {
+        let fixture = TestRepo::new();
+        let repo = repo_com_commit(&fixture);
+        assert!(matches!(
+            repo.checkout(".."),
+            Err(GitError::InvalidBranchName(_))
+        ));
+        assert!(matches!(
+            repo.checkout("nao-existe"),
+            Err(GitError::BranchNotFound(_))
+        ));
+        assert!(matches!(
+            repo.delete_branch("/x"),
+            Err(GitError::InvalidBranchName(_))
+        ));
+        assert!(matches!(
+            repo.delete_branch("nao-existe"),
+            Err(GitError::BranchNotFound(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_exige_owner_execute() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, "x").unwrap();
+        for (mode, expected) in [
+            (0o100u32, true),
+            (0o010, false),
+            (0o644, false),
+            (0o111, true),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(is_executable(&metadata), expected, "mode {mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_recusa_fifo() {
+        let fixture = TestRepo::new();
+        let fifo = fixture.path.join("fifo");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&fixture.path).unwrap();
+        assert!(matches!(
+            repo.stage(&[repo.root().join("fifo")]),
+            Err(GitError::InvalidPath(_))
         ));
     }
 

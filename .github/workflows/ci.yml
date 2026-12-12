@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rust:
     strategy:
@@ -12,26 +19,31 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: fmt
         run: cargo fmt --all -- --check
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: build
-        run: cargo build --workspace --release
+        run: cargo build --locked --workspace --release
 
   distros:
     # Build/test em distros além do Ubuntu (GH não tem runners nativos Fedora/Arch)
@@ -44,14 +56,17 @@ jobs:
           - image: archlinux:latest
             deps: "pacman -Syu --noconfirm --needed curl ca-certificates git gcc pkg-config" # -Syu: -Sy parcial quebra (openssl da imagem vs repos)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container: ${{ matrix.distro.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Instalar dependências do sistema
         run: ${{ matrix.distro.deps }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
@@ -59,58 +74,73 @@ jobs:
       # cache colidiria com a do ubuntu-latest (mesmo runner.os=Linux)
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: build
-        run: cargo build --workspace --release
+        run: cargo build --locked --workspace --release
 
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Ler rust-version do workspace
         id: msrv
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 \
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "arandu") | .rust_version')
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "rust-version inválida: $version" >&2; exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "MSRV do workspace: $version"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: check
-        run: cargo check --workspace
+        run: cargo check --locked --workspace
 
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
   features:
     # Feature powerset do workspace (com `screenshot-tests` vazia, qualquer
     # combinação deve compilar). `--no-dev-deps` evita compilar wgpu/kittest.
     name: Feature powerset (cargo-hack)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: taiki-e/install-action@cargo-hack
+      - uses: taiki-e/install-action@4a62515d0164a40ba69075f10a332ccb119cd30d # cargo-hack
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: features
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo hack check
         run: cargo hack check --workspace --feature-powerset --no-dev-deps
@@ -119,8 +149,11 @@ jobs:
     # Renderização headless via wgpu + lavapipe (Vulkan por software).
     name: Screenshots (lavapipe)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Instalar Vulkan + lavapipe
         run: |
@@ -134,11 +167,12 @@ jobs:
           test -n "$LVP"
           echo "VK_ICD_FILENAMES=$LVP" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: screenshot
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Rodar snapshots (headless)
         env:
@@ -146,12 +180,24 @@ jobs:
           VK_ICD_FILENAMES: ${{ env.VK_ICD_FILENAMES }}
         run: |
           unset DISPLAY WAYLAND_DISPLAY
-          cargo test -p arandu-ui --features screenshot-tests --test screenshots -- --test-threads=1
+          cargo test --locked -p arandu-ui --features screenshot-tests --test screenshots -- --test-threads=1
 
       - name: Subir snapshots em caso de falha
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: snapshots
           path: crates/ui/tests/snapshots
           if-no-files-found: ignore
+
+  locales:
+    name: Paridade de locales (en × pt-BR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Comparar chaves e placeholders dos locales
+        run: python3 scripts/check-locales.py

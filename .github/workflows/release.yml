@@ -3,10 +3,10 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   binaries:
@@ -24,18 +24,19 @@ jobs:
             bin: arandu.exe
             cmd: 7z a arandu-windows-x86_64.zip arandu.exe
           - os: macos-latest
-            artifact: arandu-macos-universal.tar.gz
+            artifact: arandu-macos-arm64.tar.gz
             bin: arandu
-            cmd: tar -czf arandu-macos-universal.tar.gz arandu
+            cmd: tar -czf arandu-macos-arm64.tar.gz arandu
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          key: release
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      # Sem cache de build no release: artefato sai de checkout limpo com --locked.
 
       - name: Build release
         run: cargo build --release --locked
@@ -48,7 +49,7 @@ jobs:
           ${{ matrix.cmd }}
 
       - name: Enviar artefato
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
@@ -56,11 +57,16 @@ jobs:
   release:
     name: Publicar GitHub Release
     needs: binaries
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
           path: dist
@@ -69,7 +75,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "Arandu ${{ github.ref_name }}" \
-            --generate-notes \
-            dist/*
+          cd dist
+          sha256sum arandu-* > SHA256SUMS
+          ls -la
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" dist/* --clobber
+          else
+            gh release create "${{ github.ref_name }}" \
+              --title "Arandu ${{ github.ref_name }}" \
+              --generate-notes \
+              dist/*
+          fi

@@ -11,12 +11,12 @@ fmt:
 # Verifica formatação, lints e compilação de todos os alvos.
 check:
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo check --workspace --all-targets
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo check --locked --workspace --all-targets
 
 # Roda todos os testes do workspace.
 test:
-    cargo test --workspace
+    cargo test --locked --workspace
 
 # Gera/atualiza os snapshots de tela (egui_kittest + wgpu headless).
 screenshot:
@@ -36,19 +36,20 @@ test-all:
     # Requer cargo-hack: cargo install cargo-hack --locked
     cargo hack test --workspace --feature-powerset --exclude-features screenshot-tests
 
-# Checa o MSRV (1.95) em todos os alvos.
+# Checa o MSRV (derivado de [workspace.package].rust-version) em todos os alvos.
 msrv:
     # Requer a toolchain 1.95 e o cargo-hack:
     #   rustup toolchain install 1.95 && cargo install cargo-hack --locked
-    cargo +1.95 hack check --workspace --all-targets --rust-version
+    version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
+    cargo +"$version" hack check --workspace --all-targets --rust-version
 
 # Build de debug do workspace.
 build:
-    cargo build --workspace
+    cargo build --locked --workspace
 
 # Build de release e artefato versionado em dist/.
 release:
-    cargo build --workspace --release
+    cargo build --locked --workspace --release
     mkdir -p dist
     cp "target/release/{{binary}}" "dist/{{binary}}"
     cp "target/release/{{binary}}" "dist/arandu-v{{version}}-{{binary}}"

@@ -8,21 +8,32 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
+use arandu_config::Action;
+
 use arandu_core::fs::Entry;
-use arandu_core::preview::{PreviewContent, PreviewError};
-use egui::{Color32, FontId, text::TextFormat};
+use arandu_core::fs::format_size;
+use arandu_core::preview::{
+    PreviewContent, PreviewError, PreviewRequest, UnsupportedReason, hex_row,
+};
+use egui::{
+    Align, Color32, FontId, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, pos2,
+    text::TextFormat, vec2,
+};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
-use super::util::parse_csv_row;
-use super::{CSV_MAX_ROWS, MAX_HIGHLIGHT_LINES, PREVIEW_CACHE_CAP};
+use super::util::{action_description, format_modified, parse_csv_row, with_alpha};
+use super::{
+    CSV_CELL_W, CSV_MAX_ROWS, CSV_ROW_H, HEADER_H, HEX_ROW_BYTES, MAX_HIGHLIGHT_LINES,
+    PREVIEW_CACHE_CAP,
+};
 
 /// Chave de cache do preview: caminho + mtime.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -282,4 +293,688 @@ pub(super) fn plain_text_job(text: &str, format: TextFormat) -> egui::text::Layo
         job.append("\n", 0.0, format.clone());
     }
     job
+}
+
+impl super::AranduApp {
+    /// Drena o resultado da leitura de preview em background.
+    pub(super) fn pump_preview(&mut self) {
+        let received = self
+            .preview
+            .receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
+        let Some((generation, key, result)) = received else {
+            return;
+        };
+        // Resposta de uma requisição já substituída: descarta.
+        if generation != self.preview.generation {
+            self.preview.receiver = None;
+            return;
+        }
+        self.preview.receiver = None;
+        if self.preview.pending.as_ref() == Some(&key) {
+            self.preview.pending = None;
+        }
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(error) => PreviewEntry::Failed(Arc::new(error.to_string())),
+        };
+        self.preview.cache.insert(key, entry);
+    }
+
+    /// Dispara (se necessário) a leitura do item focado.
+    ///
+    /// Diretórios não são lidos: o painel mostra apenas o card de metadados.
+    pub(super) fn ensure_preview(
+        &mut self,
+        entry: Option<&Entry>,
+        dark: bool,
+        text_color: Color32,
+    ) {
+        let Some(entry) = entry else {
+            return;
+        };
+        if entry.is_dir {
+            return;
+        }
+
+        let key = PreviewKey::for_entry(entry);
+        if self.preview.cache.get(&key).is_some() {
+            self.preview.cache.touch(&key);
+            return;
+        }
+        if self.preview.pending.as_ref() == Some(&key) {
+            return;
+        }
+
+        // Cancela a leitura anterior: navegar rápido não deve empilhar threads
+        // nem deixar resultados obsoletos chegarem ao cache.
+        self.preview.cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview.cancel = Arc::clone(&cancel);
+        self.preview.generation = self.preview.generation.wrapping_add(1);
+        let generation = self.preview.generation;
+
+        let (sender, receiver) = mpsc::channel();
+        self.preview.receiver = Some(receiver);
+        self.preview.pending = Some(key.clone());
+
+        let request = PreviewRequest {
+            path: entry.path.clone(),
+            size_hint: entry.size,
+        };
+        // Preview é leitura pura: não passa pela fila de operações.
+        std::thread::spawn(move || {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = request
+                .load()
+                .map(|content| prepare_preview(content, dark, text_color));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = sender.send((generation, key, result));
+        });
+    }
+    /// Desenha o painel de preview completo (header + corpo).
+    pub(super) fn draw_preview(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        entry: Option<&Entry>,
+        visuals: &egui::Visuals,
+    ) {
+        ui.painter().rect_filled(rect, 0.0, visuals.faint_bg_color);
+
+        let inner = Rect::from_min_max(
+            pos2(rect.left() + 8.0, rect.top()),
+            pos2(rect.right() - 8.0, rect.bottom()),
+        );
+        // Hint do painel: binding efetivo (respeita preset/overrides) + descrição.
+        let toggle_hint = self
+            .keymap
+            .effective(Action::TogglePreview)
+            .into_iter()
+            .next()
+            .map(|binding| format!("{binding} {}", action_description(Action::TogglePreview)));
+        let kind_label = entry.and_then(|entry| self.preview_kind_label(entry));
+        ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let header = ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), HEADER_H),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(rust_i18n::t!("preview_title")).strong());
+                    if let Some(kind) = &kind_label {
+                        ui.label(
+                            RichText::new("·")
+                                .size(12.5)
+                                .color(visuals.weak_text_color()),
+                        );
+                        ui.label(
+                            RichText::new(kind)
+                                .size(12.5)
+                                .color(visuals.weak_text_color()),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(hint) = &toggle_hint {
+                            ui.label(
+                                RichText::new(hint)
+                                    .size(12.5)
+                                    .color(visuals.weak_text_color()),
+                            );
+                        }
+                    });
+                },
+            );
+            ui.painter().hline(
+                header.response.rect.x_range(),
+                header.response.rect.bottom(),
+                visuals.widgets.noninteractive.bg_stroke,
+            );
+
+            let body =
+                Rect::from_min_max(pos2(inner.left(), header.response.rect.bottom()), inner.max);
+            self.draw_preview_body(ui, body, entry, visuals);
+        });
+
+        ui.painter().vline(
+            rect.left(),
+            rect.y_range(),
+            visuals.widgets.noninteractive.bg_stroke,
+        );
+    }
+
+    pub(super) fn draw_preview_body(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        entry: Option<&Entry>,
+        visuals: &egui::Visuals,
+    ) {
+        let Some(entry) = entry else {
+            draw_preview_empty(ui, body, visuals);
+            return;
+        };
+
+        // Diretórios: apenas metadados (tamanho indisponível).
+        if entry.is_dir {
+            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                draw_preview_metadata(ui, entry);
+            });
+            return;
+        }
+
+        let key = PreviewKey::for_entry(entry);
+        // Ao trocar de arquivo, os ScrollAreas do preview devem voltar ao topo.
+        // Dentro do mesmo arquivo o scroll é preservado.
+        let reset_scroll = self.preview.scroll_key.as_ref() != Some(&key);
+        if reset_scroll {
+            self.preview.scroll_key = Some(key.clone());
+        }
+        match self.preview.cache.get(&key) {
+            Some(PreviewEntry::ReadyText {
+                content,
+                dark: job_dark,
+                job,
+            }) => match &*content {
+                PreviewContent::Text {
+                    text,
+                    truncated,
+                    syntax_name,
+                } => {
+                    self.draw_preview_text(
+                        ui,
+                        body,
+                        &key,
+                        text,
+                        *truncated,
+                        syntax_name.as_deref(),
+                        reset_scroll,
+                        Some((job_dark, &job)),
+                    );
+                }
+                PreviewContent::Json { text, truncated } => {
+                    self.draw_preview_text(
+                        ui,
+                        body,
+                        &key,
+                        text,
+                        *truncated,
+                        Some("json"),
+                        reset_scroll,
+                        Some((job_dark, &job)),
+                    );
+                }
+                _ => {
+                    draw_preview_centered(ui, body, rust_i18n::t!("preview_loading"), visuals);
+                }
+            },
+            Some(PreviewEntry::ReadyCsv { csv, truncated }) => {
+                self.draw_preview_csv(ui, body, &csv, truncated, reset_scroll);
+            }
+            Some(PreviewEntry::ReadyImage { rgba }) => {
+                self.draw_preview_image(ui, body, &key, &rgba, visuals);
+            }
+            Some(PreviewEntry::Ready(content)) => match &*content {
+                PreviewContent::Text {
+                    text,
+                    truncated,
+                    syntax_name,
+                } => {
+                    self.draw_preview_text(
+                        ui,
+                        body,
+                        &key,
+                        text,
+                        *truncated,
+                        syntax_name.as_deref(),
+                        reset_scroll,
+                        None,
+                    );
+                }
+                PreviewContent::Markdown { text, truncated } => {
+                    self.draw_preview_markdown(ui, body, text, *truncated, reset_scroll);
+                }
+                PreviewContent::Hex {
+                    bytes, truncated, ..
+                } => {
+                    self.draw_preview_hex(ui, body, bytes, *truncated, reset_scroll);
+                }
+                PreviewContent::Csv { text, truncated } => {
+                    let parsed = parse_csv_preview(text);
+                    self.draw_preview_csv(ui, body, &parsed, *truncated, reset_scroll);
+                }
+                PreviewContent::Json { text, truncated } => {
+                    self.draw_preview_text(
+                        ui,
+                        body,
+                        &key,
+                        text,
+                        *truncated,
+                        Some("json"),
+                        reset_scroll,
+                        None,
+                    );
+                }
+                PreviewContent::Image { image, .. } => {
+                    let rgba = image.to_rgba8();
+                    self.draw_preview_rgba(ui, body, &key, &rgba, visuals);
+                }
+                PreviewContent::Pdf { page, .. } => {
+                    self.draw_preview_rgba(ui, body, &key, page, visuals);
+                }
+                PreviewContent::Unsupported { reason } => {
+                    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                        draw_preview_metadata(ui, entry);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(rust_i18n::t!("preview_unavailable"))
+                                .color(visuals.warn_fg_color),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(preview_reason(*reason)).color(visuals.weak_text_color()),
+                        );
+                    });
+                }
+            },
+            Some(PreviewEntry::Failed(error)) => {
+                ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                    draw_preview_metadata(ui, entry);
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(rust_i18n::t!("preview_unavailable"))
+                            .color(visuals.warn_fg_color),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(error.as_str()).color(visuals.weak_text_color()));
+                });
+            }
+            None => {
+                draw_preview_centered(ui, body, rust_i18n::t!("preview_loading"), visuals);
+            }
+        }
+    }
+
+    // Parâmetros de renderização são explícitos para manter o fluxo do preview
+    // legível; agrupar em struct só criaria ruído aqui.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_preview_text(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        key: &PreviewKey,
+        text: &str,
+        truncated: bool,
+        syntax_name: Option<&str>,
+        reset_scroll: bool,
+        prebuilt: Option<(bool, &Arc<egui::text::LayoutJob>)>,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let text_color = ui.visuals().text_color();
+        // Job preparado no worker quando o tema não mudou desde o spawn;
+        // troca de tema reconstrói localmente (caminho anterior).
+        let job = match prebuilt {
+            Some((job_dark, job)) if job_dark == dark => Arc::clone(job),
+            _ => match &self.preview.job {
+                Some((cached_key, cached_dark, cached_job))
+                    if cached_key == key && *cached_dark == dark =>
+                {
+                    Arc::clone(cached_job)
+                }
+                _ => {
+                    let job = Arc::new(build_text_job(text, syntax_name, dark, text_color));
+                    self.preview.job = Some((key.clone(), dark, Arc::clone(&job)));
+                    job
+                }
+            },
+        };
+
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            if truncated {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(rust_i18n::t!("preview_truncated"))
+                        .size(12.5)
+                        .color(ui.visuals().warn_fg_color),
+                );
+                ui.add_space(4.0);
+            }
+            let mut area = ScrollArea::both()
+                .id_salt("preview-text")
+                .auto_shrink([false, false]);
+            if reset_scroll {
+                area = area
+                    .vertical_scroll_offset(0.0)
+                    .horizontal_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.add(Label::new(job).selectable(false));
+            });
+        });
+    }
+
+    /// Rótulo do tipo detectado exibido no header do painel.
+    pub(super) fn preview_kind_label(&self, entry: &Entry) -> Option<String> {
+        if entry.is_dir {
+            return Some(rust_i18n::t!("preview_kind_directory").to_string());
+        }
+        let key = PreviewKey::for_entry(entry);
+        let cached = self.preview.cache.get(&key)?;
+        let content_label = |content: &PreviewContent| match content {
+            PreviewContent::Text { .. } => Some(rust_i18n::t!("preview_kind_text").to_string()),
+            PreviewContent::Markdown { .. } => {
+                Some(rust_i18n::t!("preview_kind_markdown").to_string())
+            }
+            PreviewContent::Hex { .. } => Some(rust_i18n::t!("preview_kind_hex").to_string()),
+            PreviewContent::Csv { .. } => Some(rust_i18n::t!("preview_kind_csv").to_string()),
+            PreviewContent::Json { .. } => Some(rust_i18n::t!("preview_kind_json").to_string()),
+            PreviewContent::Image { .. } => Some(rust_i18n::t!("preview_kind_image").to_string()),
+            PreviewContent::Pdf { page_count, .. } => Some(format!(
+                "{} — {}",
+                rust_i18n::t!("preview_kind_pdf"),
+                rust_i18n::t!("preview_pdf_pages", count => *page_count)
+            )),
+            PreviewContent::Unsupported { .. } => None,
+        };
+        match &cached {
+            PreviewEntry::Ready(content) | PreviewEntry::ReadyText { content, .. } => {
+                content_label(content)
+            }
+            PreviewEntry::ReadyCsv { .. } => Some(rust_i18n::t!("preview_kind_csv").to_string()),
+            PreviewEntry::ReadyImage { .. } => {
+                Some(rust_i18n::t!("preview_kind_image").to_string())
+            }
+            PreviewEntry::Failed(_) => None,
+        }
+    }
+
+    pub(super) fn draw_preview_markdown(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        text: &str,
+        truncated: bool,
+        reset_scroll: bool,
+    ) {
+        let cache = &mut self.preview.markdown_cache;
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            if truncated {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(rust_i18n::t!("preview_truncated"))
+                        .size(12.5)
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+            let mut area = ScrollArea::vertical()
+                .id_salt("preview-markdown")
+                .auto_shrink([false, false]);
+            if reset_scroll {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
+                ui.add_space(4.0);
+                egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+                ui.add_space(8.0);
+            });
+        });
+    }
+
+    pub(super) fn draw_preview_hex(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        bytes: &[u8],
+        truncated: bool,
+        reset_scroll: bool,
+    ) {
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            if truncated {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(rust_i18n::t!("preview_truncated"))
+                        .size(12.5)
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+            let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+            let rows = bytes.len().div_ceil(HEX_ROW_BYTES);
+            let weak_color = ui.visuals().weak_text_color();
+            let mut area = ScrollArea::vertical()
+                .id_salt("preview-hex")
+                .auto_shrink([false, false]);
+            if reset_scroll {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show_rows(ui, row_height, rows, |ui, row_range| {
+                for row in row_range {
+                    let offset = row * HEX_ROW_BYTES;
+                    let end = (offset + HEX_ROW_BYTES).min(bytes.len());
+                    let (offset_text, hex_text, ascii_text) = hex_row(offset, &bytes[offset..end]);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.label(RichText::new(offset_text).monospace().color(weak_color));
+                        ui.label(RichText::new(hex_text).monospace());
+                        ui.label(RichText::new(ascii_text).monospace().color(weak_color));
+                    });
+                }
+            });
+        });
+    }
+
+    pub(super) fn draw_preview_csv(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        parsed: &CsvPreview,
+        truncated: bool,
+        reset_scroll: bool,
+    ) {
+        // O parse roda na thread de leitura (ver prepare_preview); o desenho
+        // é virtualizado e não depende do número total de linhas.
+
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            if truncated {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(rust_i18n::t!("preview_truncated"))
+                        .size(12.5)
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+            // Linha 0 = cabeçalho; demais = registros.
+            let total = parsed.rows.len() + 1;
+            let mut area = ScrollArea::both()
+                .id_salt("preview-csv")
+                .auto_shrink([false, false]);
+            if reset_scroll {
+                area = area
+                    .vertical_scroll_offset(0.0)
+                    .horizontal_scroll_offset(0.0);
+            }
+            area.show_rows(ui, CSV_ROW_H, total, |ui, range| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                for row_index in range {
+                    ui.horizontal(|ui| {
+                        if row_index == 0 {
+                            for field in &parsed.headers {
+                                csv_cell(ui, field, true, ui.visuals().strong_text_color());
+                            }
+                        } else if let Some(row) = parsed.rows.get(row_index - 1) {
+                            for field in row {
+                                csv_cell(ui, field, false, ui.visuals().text_color());
+                            }
+                        }
+                    });
+                }
+            });
+            if parsed.capped {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(rust_i18n::t!("preview_csv_limit", count => CSV_MAX_ROWS))
+                        .size(12.5)
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+        });
+    }
+
+    pub(super) fn draw_preview_image(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        key: &PreviewKey,
+        rgba: &image::RgbaImage,
+        visuals: &egui::Visuals,
+    ) {
+        // O decode para RGBA roda na thread de leitura (ver prepare_preview);
+        // aqui só a textura (cacheada por chave em draw_preview_rgba).
+        self.draw_preview_rgba(ui, body, key, rgba, visuals);
+    }
+
+    pub(super) fn draw_preview_rgba(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        key: &PreviewKey,
+        rgba: &image::RgbaImage,
+        _visuals: &egui::Visuals,
+    ) {
+        let stale = self
+            .preview
+            .texture
+            .as_ref()
+            .map(|(cached_key, _)| cached_key != key)
+            .unwrap_or(true);
+        if stale {
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let texture = ui.ctx().load_texture(
+                format!("preview:{}", key.path.display()),
+                color,
+                egui::TextureOptions::LINEAR,
+            );
+            self.preview.texture = Some((key.clone(), texture));
+        }
+
+        let Some((_, texture)) = &self.preview.texture else {
+            return;
+        };
+        let texture = texture.clone();
+
+        let available = body.size() - vec2(0.0, 8.0);
+        let width = rgba.width() as f32;
+        let height = rgba.height() as f32;
+        let scale = (available.x / width)
+            .min(available.y / height)
+            .clamp(0.01, 1.0);
+        let size = vec2(width * scale, height * scale);
+
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(body)
+                .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+            |ui| {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    texture.id(),
+                    size,
+                )));
+            },
+        );
+    }
+}
+
+/// Card de metadados usado por diretórios, binários e erros de leitura.
+pub(super) fn draw_preview_metadata(ui: &mut Ui, entry: &Entry) {
+    ui.add_space(8.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(&entry.name).size(15.0).strong());
+        ui.add_space(4.0);
+        let weak = ui.visuals().weak_text_color();
+        let size = if entry.is_dir {
+            String::from("—")
+        } else {
+            format_size(entry.size)
+        };
+        ui.label(
+            RichText::new(format!("{}: {size}", rust_i18n::t!("preview_size")))
+                .size(12.5)
+                .color(weak),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{}: {}",
+                rust_i18n::t!("preview_modified"),
+                format_modified(entry.modified)
+            ))
+            .size(12.5)
+            .color(weak),
+        );
+    });
+}
+/// Empty state do preview: ícone e dica central em texto fraco.
+pub(super) fn draw_preview_empty(ui: &mut Ui, body: Rect, visuals: &egui::Visuals) {
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((body.height() / 2.0 - 44.0).max(8.0));
+            ui.label(
+                RichText::new("🗋")
+                    .size(36.0)
+                    .color(with_alpha(visuals.weak_text_color(), 140)),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(rust_i18n::t!("preview_empty"))
+                    .size(13.0)
+                    .color(visuals.weak_text_color()),
+            );
+        });
+    });
+}
+pub(super) fn draw_preview_centered(
+    ui: &mut Ui,
+    body: Rect,
+    text: impl Into<String>,
+    visuals: &egui::Visuals,
+) {
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+        |ui| {
+            ui.label(RichText::new(text.into()).color(visuals.weak_text_color()));
+        },
+    );
+}
+
+pub(super) fn preview_reason(reason: UnsupportedReason) -> String {
+    let key = match reason {
+        UnsupportedReason::Directory => "preview_reason_directory",
+        UnsupportedReason::Binary => "preview_reason_binary",
+        UnsupportedReason::TooLarge => "preview_reason_too_large",
+        UnsupportedReason::Pdf => "preview_reason_pdf",
+    };
+    rust_i18n::t!(key).to_string()
+}
+/// Célula de largura fixa do preview CSV (mantém colunas alinhadas).
+pub(super) fn csv_cell(ui: &mut Ui, field: &str, strong: bool, color: Color32) {
+    let mut rich = RichText::new(if field.is_empty() { " " } else { field })
+        .size(12.5)
+        .color(color);
+    if strong {
+        rich = rich.strong();
+    }
+    let response = ui.add_sized(
+        vec2(CSV_CELL_W, CSV_ROW_H),
+        Label::new(rich).truncate().sense(Sense::hover()),
+    );
+    response.on_hover_text(field);
 }

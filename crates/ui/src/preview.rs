@@ -191,6 +191,9 @@ pub(super) fn prepare_preview(
     }
 }
 
+/// Máximo de texturas de preview mantidas na GPU (LRU).
+const PREVIEW_TEXTURE_CAP: usize = 8;
+
 /// Estado do painel de preview (F3).
 #[derive(Default)]
 pub(super) struct PreviewState {
@@ -207,8 +210,9 @@ pub(super) struct PreviewState {
     pub(super) generation: u64,
     /// Job de highlight do preview de texto atual.
     pub(super) job: Option<(PreviewKey, bool, Arc<egui::text::LayoutJob>)>,
-    /// Textura da imagem/PDF atual.
-    pub(super) texture: Option<(PreviewKey, egui::TextureHandle)>,
+    /// Texturas de imagem/PDF dos previews recentes (LRU pequeno;
+    /// evita realocar a GPU ao voltar a um arquivo já exibido).
+    pub(super) textures: Vec<(PreviewKey, egui::TextureHandle)>,
     /// Cache de layout/renderização do Markdown.
     pub(super) markdown_cache: egui_commonmark::CommonMarkCache,
     /// Chave renderizada no frame anterior; quando muda, o scroll volta ao topo.
@@ -838,29 +842,41 @@ impl super::AranduApp {
         rgba: &image::RgbaImage,
         _visuals: &egui::Visuals,
     ) {
-        let stale = self
+        let texture = match self
             .preview
-            .texture
-            .as_ref()
-            .map(|(cached_key, _)| cached_key != key)
-            .unwrap_or(true);
-        if stale {
-            let color = egui::ColorImage::from_rgba_unmultiplied(
-                [rgba.width() as usize, rgba.height() as usize],
-                rgba.as_raw(),
-            );
-            let texture = ui.ctx().load_texture(
-                format!("preview:{}", key.path.display()),
-                color,
-                egui::TextureOptions::LINEAR,
-            );
-            self.preview.texture = Some((key.clone(), texture));
-        }
-
-        let Some((_, texture)) = &self.preview.texture else {
-            return;
+            .textures
+            .iter()
+            .position(|(cached_key, _)| cached_key == key)
+        {
+            Some(position) => {
+                // Toque LRU: move para o fim (mais recente).
+                let item = self.preview.textures.remove(position);
+                let handle = item.1.clone();
+                self.preview.textures.push(item);
+                handle
+            }
+            None => {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                let version = key
+                    .modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                let texture = ui.ctx().load_texture(
+                    format!("preview:{}:{version}", key.path.display()),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.preview.textures.push((key.clone(), texture.clone()));
+                while self.preview.textures.len() > PREVIEW_TEXTURE_CAP {
+                    // Descartar o handle libera a textura na GPU.
+                    let _evicted = self.preview.textures.remove(0);
+                }
+                texture
+            }
         };
-        let texture = texture.clone();
 
         let available = body.size() - vec2(0.0, 8.0);
         let width = rgba.width() as f32;

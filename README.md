@@ -20,6 +20,28 @@ completo, quick-open fuzzy, tags, plugins Lua, temas/keymap). Veja
 **📖 [Guia de como rodar](docs/GUIA.md)** — binários prontos para Linux,
 Windows e macOS (binário arm64, testado apenas em CI), ou compile do código-fonte.
 
+## Telas
+
+![Janela principal do Arandu no tema escuro](docs/screenshots/main-dark.png)
+*Janela principal (tema escuro) sobre um diretório de demonstração.*
+
+![Janela principal do Arandu no tema claro](docs/screenshots/main-light.png)
+*A mesma janela no tema claro, sobre o mesmo fixture.*
+
+![Painel Git com arquivos staged, modificados e não rastreados](docs/screenshots/git-panel.png)
+*Painel Git (Ctrl+G) num repositório temporário: `staged.txt` preparado, `main.rs` modificado e `rascunho.txt` não rastreado. Repare nos marcadores `A`/`M`.*
+
+![Preview de arquivo markdown](docs/screenshots/preview.png)
+*Preview (F3) renderizando o `README.md` do fixture, com markdown formatado.*
+
+![Quick-open com resultados da busca](docs/screenshots/quick-open.png)
+*Quick-open (Ctrl+P) com a busca `main` sobre um `HOME` de demonstração com poucos arquivos indexados.*
+
+![Cheatsheet de atalhos](docs/screenshots/hints.png)
+*Cheatsheet de atalhos (F1), gerado a partir do keymap efetivo.*
+
+> As capturas foram geradas headless pelo harness de testes (`egui_kittest` + wgpu/lavapipe), dirigindo a interface real por teclado em diretórios de demonstração sob `/tmp` — caminhos, datas e conteúdos são do fixture, não de uma instalação real. A configuração não tem tela própria: é declarativa, em TOML (veja o [guia](docs/GUIA.md)).
+
 ## Funcionalidades
 
 - 🗂️ **Dual pane** com modos ícones/lista, virtualização para diretórios enormes
